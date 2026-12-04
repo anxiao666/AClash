@@ -13,6 +13,8 @@ dist-ssr
 *.local
 src-tauri/target
 src-tauri/resources/mihomo.exe
+src-tauri/resources/GeoSite.dat
+src-tauri/resources/GeoIP.dat
 release/
 
 # Editor directories and files

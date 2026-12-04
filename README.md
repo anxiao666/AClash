@@ -4,13 +4,13 @@ Lightweight Windows tray client for [mihomo](https://github.com/MetaCubeX/mihomo
 
 ## What it does
 
-- Start/stop the mihomo core
-- Import airport Clash/Mihomo YAML (URL or file)
+- Start/stop and configure the mihomo core
+- Import multiple airport Clash/Mihomo YAML subscriptions (URL or local file)
 - Import company WireGuard config separately
-- Fixed routing: company → WG, China/LAN → DIRECT, others → PROXY
-- Manual PROXY node selection
-- TUN toggle (requires Administrator)
-- Connections and logs
+- Selectable policy groups (公司 / 国内 / 国外 / Final) + custom routing rules
+- Manual PROXY node selection and concurrent latency testing
+- System proxy & TUN mode toggle (TUN requires Administrator)
+- Real-time traffic speed, outbound IP check, and logs
 
 ## Develop
 

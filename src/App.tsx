@@ -2,13 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import "./App.css";
-import powerBud from "./assets/power-bud.png";
 import { flagSrcForCode, regionCodeForNodeName } from "./regionFlag";
 import {
   addAirportFile,
   addAirportUrl,
   clearCompanyWg,
   clearLogs,
+  closeConnection,
+  closeConnections,
+  ConnectionItem,
   getAutostart,
   getConnections,
   getProxyGroup,
@@ -19,13 +21,14 @@ import {
   getRules,
   IpItem,
   listAirportNodes,
-  enableCompanyFromConf,
+  enableCompanyFromFile,
+  openDataDir,
   setCompanyEnabled,
   PolicyGroupsPayload,
   ProxyGroup,
   quitApp,
+  relaunchAsAdmin,
   readLogs,
-  readTextFile,
   removeAirport,
   removeCustomRule,
   renameAirport,
@@ -42,7 +45,6 @@ import {
   AppSettings,
   SettingsPayload,
   StatusPayload,
-  checkCompany,
   testProxyDelay,
   testProxyDelays,
   updateAirport,
@@ -179,6 +181,36 @@ function formatRate(n = 0) {
   return `${(n / 1024 / 1024).toFixed(2)} MB/s`;
 }
 
+function formatDuration(start?: string) {
+  if (!start) return "—";
+  const ts = Date.parse(start);
+  if (Number.isNaN(ts)) return "—";
+  const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ${secs % 60}s`;
+  const hours = Math.floor(mins / 60);
+  return `${hours}h ${mins % 60}m`;
+}
+
+function connectionTarget(conn: ConnectionItem) {
+  const host = conn.metadata?.host?.trim() || conn.metadata?.destinationIP?.trim() || "—";
+  const port = conn.metadata?.destinationPort?.trim();
+  return port ? `${host}:${port}` : host;
+}
+
+function connectionChain(conn: ConnectionItem) {
+  if (!conn.chains?.length) return "—";
+  return [...conn.chains].reverse().join(" → ");
+}
+
+function connectionRule(conn: ConnectionItem) {
+  const rule = conn.rule?.trim() || "";
+  const payload = conn.rulePayload?.trim() || "";
+  if (!rule) return "";
+  return payload ? `${rule}(${payload})` : rule;
+}
+
 function formatExpire(expire: number | null | undefined) {
   if (!expire) return "-";
   const d = new Date(expire * 1000);
@@ -206,9 +238,9 @@ function parseLogLines(raw: string): LogEntry[] {
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean)
-    .slice(-200)
-    .reverse();
-  return lines.map((line, idx) => {
+    .slice(-200);
+  const seen = new Map<string, number>();
+  const entries = lines.map((line) => {
     let level = "INFO";
     let time = "";
     let body = line;
@@ -222,7 +254,7 @@ function parseLogLines(raw: string): LogEntry[] {
       time = formatLogTime(kvTime?.[1] || "");
       body = kvMsg ? kvMsg[1].replace(/\\"/g, '"').replace(/\\n/g, "\n") : line;
     } else {
-      const levelMatch = line.match(/\b(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)\b/i);
+      const levelMatch = line.match(/\b(FATAL|ERROR|WARN|WARNING|INFO|DEBUG|TRACE)\b/i);
       const timeMatch = line.match(
         /(\d{4}[-\/]\d{2}[-\/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/,
       );
@@ -235,7 +267,7 @@ function parseLogLines(raw: string): LogEntry[] {
         .replace(/\bmsg="/, "")
         .replace(/"\s*$/, "")
         .replace(/^\[[^\]]*]\s*/, "")
-        .replace(/^(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)\s*/i, "")
+        .replace(/^(FATAL|ERROR|WARN|WARNING|INFO|DEBUG|TRACE)\s*/i, "")
         .replace(
           /^\d{4}[-\/]\d{2}[-\/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*/,
           "",
@@ -244,13 +276,16 @@ function parseLogLines(raw: string): LogEntry[] {
       if (!body) body = line;
     }
 
+    const occ = (seen.get(line) ?? 0) + 1;
+    seen.set(line, occ);
     return {
-      id: `${idx}-${line.slice(0, 24)}`,
+      id: `${occ}:${line}`,
       level,
       time,
       body,
     };
   });
+  return entries.reverse();
 }
 
 function NodeFlag({ name }: { name: string }) {
@@ -271,60 +306,103 @@ function NodeFlag({ name }: { name: string }) {
   );
 }
 
+function HeroNodeBadge({ name }: { name: string }) {
+  const code = regionCodeForNodeName(name);
+  const src = flagSrcForCode(code);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const showFlag = Boolean(src) && failedSrc !== src;
+  return (
+    <div className="node-hero-badge">
+      {showFlag ? (
+        <img
+          className="node-hero-flag"
+          src={src}
+          alt={code.toUpperCase()}
+          width={22}
+          height={15}
+          onError={() => setFailedSrc(src)}
+        />
+      ) : (
+        code.toUpperCase() || (name === "DIRECT" ? "DIR" : "PX")
+      )}
+    </div>
+  );
+}
+
 function PowerIcon() {
-  return <img className="power-icon" src={powerBud} alt="" width={32} height={32} />;
+  return (
+    <svg
+      className="power-icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3v8" />
+      <path d="M6.3 6.8a8 8 0 1 0 11.4 0" />
+    </svg>
+  );
 }
 
 function LogoMark() {
   return (
     <div className="logo-mark" aria-hidden="true">
-      <svg viewBox="0 0 48 48" fill="none">
+      <svg viewBox="0 0 64 64" fill="none">
         <path
-          d="M24 6 11.8 30.4c-1 2 .3 4.4 2.6 4.6 1.8.2 3.4-.8 4.1-2.4L24 17.8"
-          fill="#556b3a"
+          d="M32 9 C21 22 14 36 13 50 C22 46 28 34 32 23 Z"
+          fill="#34d399"
         />
         <path
-          d="M24 6 36.2 30.4c1 2-.3 4.4-2.6 4.6-1.8.2-3.4-.8-4.1-2.4L24 17.8"
-          fill="#6f8f4e"
+          d="M32 9 C43 22 50 36 51 50 C42 50 37 45 34 35 L32 23 Z"
+          fill="#059669"
         />
         <path
-          d="M14.2 31.2c4.2-2.4 8.2-5.8 11.2-9.4 1.1-1.3 3-1.4 4.3-.2 1.3 1.2 1.3 3.1.1 4.4-3.7 3.9-8.5 7-13.5 8.1-1.7.4-2.8-1-2.1-2.9Z"
-          fill="#e0d09a"
+          d="M15 51 C24 39 36 33 49 37 C38 38 28 45 22 52 Z"
+          fill="#6ee7b7"
         />
       </svg>
     </div>
   );
 }
 
-function VineBanner() {
-  return (
-    <div className="vine" aria-hidden="true">
-      <svg viewBox="0 0 360 36" preserveAspectRatio="xMidYMid meet">
-        <path
-          className="vine-stem"
-          d="M4 22 C28 10, 48 28, 72 18 S116 8, 140 20 188 30, 212 16 260 6, 284 18 332 28, 356 14"
-        />
-        <g className="vine-leaves">
-          <ellipse cx="28" cy="12" rx="9" ry="5" transform="rotate(-28 28 12)" />
-          <ellipse cx="56" cy="24" rx="8" ry="4.5" transform="rotate(22 56 24)" />
-          <ellipse cx="92" cy="14" rx="10" ry="5.2" transform="rotate(-18 92 14)" />
-          <ellipse cx="124" cy="26" rx="8.5" ry="4.6" transform="rotate(26 124 26)" />
-          <ellipse cx="164" cy="12" rx="9.5" ry="5" transform="rotate(-24 164 12)" />
-          <ellipse cx="196" cy="24" rx="8" ry="4.4" transform="rotate(20 196 24)" />
-          <ellipse cx="236" cy="11" rx="10" ry="5.2" transform="rotate(-16 236 11)" />
-          <ellipse cx="268" cy="24" rx="8.5" ry="4.6" transform="rotate(24 268 24)" />
-          <ellipse cx="308" cy="14" rx="9" ry="4.8" transform="rotate(-22 308 14)" />
-          <ellipse cx="340" cy="22" rx="8" ry="4.4" transform="rotate(18 340 22)" />
-        </g>
-        <g className="vine-buds">
-          <circle cx="74" cy="20" r="2.2" />
-          <circle cx="148" cy="18" r="2" />
-          <circle cx="220" cy="17" r="2.2" />
-          <circle cx="292" cy="19" r="2" />
-        </g>
-      </svg>
-    </div>
-  );
+function TabIcon({ id }: { id: "home" | "nodes" | "rules" | "logs" | "settings" }) {
+  switch (id) {
+    case "home":
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinejoin="round" aria-hidden="true">
+          <path d="M4 11l8-6 8 6v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z" />
+        </svg>
+      );
+    case "nodes":
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" aria-hidden="true">
+          <circle cx="12" cy="12" r="8" />
+          <path d="M4 12h16M12 4c2.6 2.6 2.6 13.4 0 16" />
+        </svg>
+      );
+    case "rules":
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+          <path d="M4 18h5l6-12h5M4 6h5l2 4M15 18h5" />
+        </svg>
+      );
+    case "logs":
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+          <path d="M6 7h12M6 12h12M6 17h8" />
+        </svg>
+      );
+    case "settings":
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+          <path d="M5 7h14M5 17h14" />
+          <circle cx="9" cy="7" r="2" fill="var(--panel)" />
+          <circle cx="15" cy="17" r="2" fill="var(--panel)" />
+        </svg>
+      );
+  }
 }
 
 function App() {
@@ -358,20 +436,21 @@ function App() {
     payload: "",
     target: "PROXY",
   });
+  const [logsView, setLogsView] = useState<"logs" | "connections">("logs");
   const [logFilter, setLogFilter] = useState("");
   const [logLevel, setLogLevel] = useState("ALL");
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
+  const [connections, setConnections] = useState<ConnectionItem[]>([]);
+  const [connFilter, setConnFilter] = useState("");
+  const [connSort, setConnSort] = useState<"recent" | "traffic">("recent");
+  const [closingConnId, setClosingConnId] = useState<string | null>(null);
   const [autostart, setAutostartState] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [upRate, setUpRate] = useState(0);
   const [downRate, setDownRate] = useState(0);
-  const [airportCheck, setAirportCheck] = useState<"idle" | "ok" | "bad">("idle");
-  const [companyCheck, setCompanyCheck] = useState<"idle" | "ok" | "bad">("idle");
-  const [airportCheckText, setAirportCheckText] = useState<string | null>(null);
-  const [companyCheckText, setCompanyCheckText] = useState<string | null>(null);
-  const [checking, setChecking] = useState(false);
+  const [nodeTesting, setNodeTesting] = useState(false);
   const [ipItems, setIpItems] = useState<IpItem[]>([]);
   const [ipLoading, setIpLoading] = useState(false);
   const [ipModalOpen, setIpModalOpen] = useState(false);
@@ -389,7 +468,12 @@ function App() {
   });
   const [secretVisible, setSecretVisible] = useState(false);
   const trafficRef = useRef<{ up: number; down: number; at: number } | null>(null);
-  const lastTotals = useRef<{ up: number; down: number }>({ up: 0, down: 0 });
+  const ipReqIdRef = useRef(0);
+  const [pageVisible, setPageVisible] = useState(
+    () => typeof document === "undefined" || !document.hidden,
+  );
+  const tabRef = useRef<Tab>(tab);
+  tabRef.current = tab;
 
   const airports = settingsPayload?.settings.airports || [];
 
@@ -409,6 +493,9 @@ function App() {
   const refreshStatus = useCallback(async () => {
     const s = await getStatus();
     setStatus(s);
+    if (s.startupNotice) {
+      setNotice(s.startupNotice);
+    }
     return s;
   }, []);
 
@@ -427,17 +514,22 @@ function App() {
     });
   }, []);
 
-  const refreshSettings = useCallback(async () => {
-    const payload = await getSettings();
-    setSettingsPayload(payload);
-    syncKernelDraft(payload.settings);
-    try {
-      setPolicyGroups(await getPolicyGroups());
-    } catch {
-      /* core may be down */
-    }
-    return payload;
-  }, [syncKernelDraft]);
+  const refreshSettings = useCallback(
+    async (opts?: { preserveDraft?: boolean }) => {
+      const payload = await getSettings();
+      setSettingsPayload(payload);
+      if (!opts?.preserveDraft) {
+        syncKernelDraft(payload.settings);
+      }
+      try {
+        setPolicyGroups(await getPolicyGroups());
+      } catch {
+        /* core may be down */
+      }
+      return payload;
+    },
+    [syncKernelDraft],
+  );
 
   const refreshProxies = useCallback(async () => {
     try {
@@ -459,14 +551,21 @@ function App() {
   }, []);
 
   const refreshOutboundIp = useCallback(async () => {
+    const reqId = ++ipReqIdRef.current;
     setIpLoading(true);
     try {
       const res = await getOutboundIp();
-      setIpItems(res.items || []);
+      if (reqId === ipReqIdRef.current) {
+        setIpItems(res.items || []);
+      }
     } catch {
-      setIpItems([]);
+      if (reqId === ipReqIdRef.current) {
+        setIpItems([]);
+      }
     } finally {
-      setIpLoading(false);
+      if (reqId === ipReqIdRef.current) {
+        setIpLoading(false);
+      }
     }
   }, []);
 
@@ -499,6 +598,11 @@ function App() {
     setStatus(await refreshStatus());
     await refreshProxies();
     await refreshAirportNodes();
+    try {
+      setPolicyGroups(await getPolicyGroups());
+    } catch {
+      /* core may be down */
+    }
   };
 
   useEffect(() => {
@@ -513,7 +617,7 @@ function App() {
         setNotice(msg);
       }
       void refreshStatus();
-      void refreshSettings();
+      void refreshSettings({ preserveDraft: tabRef.current === "kernel" });
       void refreshProxies();
     });
     return () => {
@@ -558,6 +662,44 @@ function App() {
   }, [tab, refreshAirportNodes, airports.length]);
 
   useEffect(() => {
+    if (tab === "kernel") void refreshSettings();
+  }, [tab, refreshSettings]);
+
+  useEffect(() => {
+    if (tab === "kernel" || !status || !settingsPayload) return;
+    if (
+      status.mixedPort !== settingsPayload.settings.mixedPort ||
+      status.externalController !== settingsPayload.settings.externalController
+    ) {
+      void refreshSettings();
+    }
+  }, [
+    tab,
+    status?.mixedPort,
+    status?.externalController,
+    settingsPayload,
+    refreshSettings,
+  ]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      const visible = !document.hidden;
+      setPageVisible(visible);
+      if (visible) {
+        void refreshStatus();
+        void refreshProxies();
+        if (tabRef.current === "logs") void refreshLogs();
+        if (tabRef.current === "rules") void refreshRules();
+      } else {
+        trafficRef.current = null;
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [refreshLogs, refreshProxies, refreshRules, refreshStatus]);
+
+  useEffect(() => {
+    if (!pageVisible) return;
     const timer = window.setInterval(() => {
       void refreshStatus();
       void refreshProxies();
@@ -565,16 +707,18 @@ function App() {
       if (tab === "rules") void refreshRules();
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [refreshLogs, refreshProxies, refreshRules, refreshStatus, tab]);
+  }, [pageVisible, refreshLogs, refreshProxies, refreshRules, refreshStatus, tab]);
 
   useEffect(() => {
     if (tab === "rules") void refreshRules();
   }, [tab, refreshRules, status?.running, settingsPayload?.company]);
 
   useEffect(() => {
+    if (!status || status.starting) return;
     void refreshOutboundIp();
   }, [
     status?.running,
+    status?.starting,
     status?.proxyEnabled,
     status?.proxyMode,
     status?.selectedProxy,
@@ -582,8 +726,8 @@ function App() {
   ]);
 
   useEffect(() => {
-    const name = (status?.selectedProxy || proxyGroup?.now || "").trim();
-    if (!status?.running || !name || name === "DIRECT") return;
+    const name = proxyGroup?.now || status?.selectedProxy || "";
+    if (!status?.running || !name.trim() || name === "DIRECT") return;
     let cancelled = false;
     void (async () => {
       try {
@@ -598,34 +742,39 @@ function App() {
     };
   }, [status?.running, status?.selectedProxy, proxyGroup?.now]);
 
+  const refreshConnections = useCallback(async () => {
+    try {
+      const data = await getConnections();
+      setConnections(Array.isArray(data.connections) ? data.connections : []);
+      const now = Date.now();
+      const up = data.uploadTotal || 0;
+      const down = data.downloadTotal || 0;
+      const prev = trafficRef.current;
+      if (prev) {
+        const dt = Math.max((now - prev.at) / 1000, 0.2);
+        setUpRate(Math.max(0, (up - prev.up) / dt));
+        setDownRate(Math.max(0, (down - prev.down) / dt));
+      }
+      trafficRef.current = { up, down, at: now };
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   useEffect(() => {
-    if (!status?.running) {
+    if (!status?.running || !pageVisible) {
+      trafficRef.current = null;
       setUpRate(0);
       setDownRate(0);
+      if (!status?.running) setConnections([]);
       return;
     }
+    void refreshConnections();
     const timer = window.setInterval(() => {
-      void (async () => {
-        try {
-          const data = await getConnections();
-          const now = Date.now();
-          const up = data.uploadTotal || 0;
-          const down = data.downloadTotal || 0;
-          lastTotals.current = { up, down };
-          const prev = trafficRef.current;
-          if (prev) {
-            const dt = Math.max((now - prev.at) / 1000, 0.2);
-            setUpRate(Math.max(0, (up - prev.up) / dt));
-            setDownRate(Math.max(0, (down - prev.down) / dt));
-          }
-          trafficRef.current = { up, down, at: now };
-        } catch {
-          /* ignore */
-        }
-      })();
+      void refreshConnections();
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [status?.running]);
+  }, [status?.running, pageVisible, refreshConnections]);
 
   const kernelVersion = useMemo(() => {
     const raw = status?.version?.version?.trim();
@@ -633,16 +782,9 @@ function App() {
     return /^v/i.test(raw) ? raw : `v${raw}`;
   }, [status]);
 
-  const currentNode = status?.selectedProxy || proxyGroup?.now || "未选择节点";
+  const currentNode = proxyGroup?.now || status?.selectedProxy || "未选择节点";
   const proxyOn = !!status?.proxyEnabled;
   const proxyMode = status?.proxyMode === "tun" ? "tun" : "system";
-  const statusLine = !status?.running
-    ? "内核启动中…"
-    : !proxyOn
-      ? "代理已关闭 · 内核运行中"
-      : proxyMode === "tun"
-        ? "代理已开启 · TUN"
-        : "代理已开启 · 系统代理";
 
   const filteredLogs = logEntries.filter((item) => {
     if (logLevel !== "ALL" && item.level !== logLevel) return false;
@@ -650,330 +792,415 @@ function App() {
     return item.body.toLowerCase().includes(logFilter.trim().toLowerCase());
   });
 
+  const filteredConnections = useMemo(() => {
+    const q = connFilter.trim().toLowerCase();
+    const list = connections.filter((conn) => {
+      if (!q) return true;
+      const haystack = [
+        connectionTarget(conn),
+        conn.metadata?.destinationIP || "",
+        conn.metadata?.process || "",
+        connectionChain(conn),
+        connectionRule(conn),
+        conn.metadata?.network || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+    return [...list].sort((a, b) => {
+      if (connSort === "traffic") {
+        const ta = (a.upload || 0) + (a.download || 0);
+        const tb = (b.upload || 0) + (b.download || 0);
+        return tb - ta;
+      }
+      return Date.parse(b.start || "") - Date.parse(a.start || "");
+    });
+  }, [connections, connFilter, connSort]);
+
   return (
     <div className="app">
-      <VineBanner />
-
       {tab === "home" && (
         <div className="shell">
           <header className="hero">
             <div className="hero-top">
               <div className="brand-block">
                 <LogoMark />
-                <div className="brand-text">
-                  <h1>AClash</h1>
-                  <p>{statusLine}</p>
-                </div>
+                <h1>AClash</h1>
               </div>
               <button
-                className={`power ${proxyOn ? "on" : ""}`}
-                disabled={busy}
-                title={proxyOn ? "关闭代理" : "开启代理"}
-                onClick={() =>
-                  void run(async () => {
-                    setStatus(await setProxyEnabled(!proxyOn));
-                  })
-                }
+                className="hero-ver"
+                type="button"
+                title="内核设置"
+                onClick={() => setTab("kernel")}
               >
-                <PowerIcon />
+                {kernelVersion} · :{status?.mixedPort ?? "-"}
               </button>
             </div>
-            <div className="hero-controls">
-              <div className="seg compact">
+            <div className="hero-center">
+              <div className={`power-orb ${proxyOn ? "on" : ""}`}>
+                <span className="power-ring" aria-hidden="true" />
+                <span className="power-ring-glow" aria-hidden="true" />
                 <button
-                  className={proxyMode === "tun" ? "active" : ""}
+                  className={`power ${proxyOn ? "on" : ""}`}
                   disabled={busy}
+                  title={proxyOn ? "关闭代理" : "开启代理"}
                   onClick={() =>
                     void run(async () => {
-                      setStatus(await setProxyMode("tun"));
+                      setStatus(await setProxyEnabled(!proxyOn));
                     })
                   }
                 >
-                  TUN
-                </button>
-                <button
-                  className={proxyMode === "system" ? "active" : ""}
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      setStatus(await setProxyMode("system"));
-                    })
-                  }
-                >
-                  系统代理
+                  <PowerIcon />
                 </button>
               </div>
-            </div>
-          </header>
-          {error ? <div className="error">{error}</div> : null}
-          {notice ? <div className="notice">{notice}</div> : null}
-        </div>
-      )}
-
-      {tab !== "home" && error ? <div className="error">{error}</div> : null}
-      {tab !== "home" && notice ? <div className="notice">{notice}</div> : null}
-
-      <main className="content">
-        {tab === "home" && (
-          <div className="page page-home">
-            <div className="page-body stack">
-            <div className="speed-bar">
-              <div className="speed-cell">
-                <div className="label">
-                  <span className="arrow up">↑</span>
-                  <span>上行</span>
-                </div>
-                <div className="value">{status?.running ? formatRate(upRate) : "—"}</div>
+              <div className="hero-status">
+                {!status || status.starting
+                  ? "内核启动中…"
+                  : !status.running
+                    ? "内核未运行"
+                    : proxyOn
+                      ? "代理已开启"
+                      : "代理未开启"}
               </div>
-              <div className="speed-divider" />
-              <div className="speed-cell">
-                <div className="label">
-                  <span className="arrow down">↓</span>
-                  <span>下行</span>
-                </div>
-                <div className="value">{status?.running ? formatRate(downRate) : "—"}</div>
+              <div className="hero-sub">
+                {!status || status.starting
+                  ? "正在初始化 mihomo 内核"
+                  : !status.running
+                    ? "请先启动内核后再开启代理"
+                    : proxyOn
+                      ? `流量正经由 ${proxyMode === "tun" ? "TUN" : "系统代理"} 接管`
+                      : "点击上方按钮开启代理"}
               </div>
-            </div>
-
-            <button className="policy" type="button" onClick={() => setTab("nodes")}>
-              <div>
-                <div className="title">当前节点</div>
-                <div className="desc">
-                  <NodeFlag name={currentNode} />
-                  {currentNode} ·{" "}
-                  {(() => {
-                    const delay = delays[currentNode];
-                    if (delay === "bad") return "超时";
-                    if (typeof delay === "number") return `${delay} ms`;
-                    return "未测速";
-                  })()}
-                </div>
-              </div>
-              <span className="chip">{proxyOn ? "代理中" : "未开启"}</span>
-            </button>
-
-            <button className="policy" type="button" onClick={() => setTab("rules")}>
-              <div>
-                <div className="title">分流规则</div>
-                <div className="desc">
-                  {policyGroups?.company
-                    ? `公司 ${policyGroups.company.now} · `
-                    : ""}
-                  国内 {policyGroups?.domestic.now || settingsPayload?.settings.policyDomestic || "DIRECT"}
-                  {" · "}
-                  国外 {policyGroups?.foreign.now || settingsPayload?.settings.policyForeign || "PROXY"}
-                  {" · "}
-                  Final {policyGroups?.finalGroup.now || settingsPayload?.settings.policyFinal || "PROXY"}
-                </div>
-              </div>
-              <span className="chip">策略</span>
-            </button>
-
-            <section className="card soft status-overview">
-              <div className="status-head">
-                <div className="title">状态总览</div>
-                <button
-                  className="ghost linkish"
-                  disabled={busy || checking || !status?.running}
-                  type="button"
-                  onClick={() =>
-                    void run(async () => {
-                      setChecking(true);
-                      try {
-                        if (status?.airportConfigured) {
-                          const node =
-                            status.selectedProxy ||
-                            proxyGroup?.now ||
-                            (proxyGroup?.all || []).find((n) => n !== "DIRECT");
-                          if (!node) {
-                            setAirportCheck("bad");
-                            setAirportCheckText("无可用节点");
-                          } else {
-                            try {
-                              const ms = await testProxyDelay(node);
-                              setAirportCheck("ok");
-                              setAirportCheckText(`${ms} ms`);
-                            } catch {
-                              setAirportCheck("bad");
-                              setAirportCheckText("异常");
-                            }
-                          }
-                        } else {
-                          setAirportCheck("idle");
-                          setAirportCheckText(null);
-                        }
-
-                        if (settingsPayload?.company?.enabled) {
-                          const companyName =
-                            settingsPayload.company.name || "公司VPN";
-                          const policyNow =
-                            policyGroups?.company?.now ||
-                            settingsPayload.settings.policyCompany ||
-                            companyName;
-                          try {
-                            if (policyNow === "DIRECT") {
-                              setCompanyCheck("ok");
-                              setCompanyCheckText("策略·直连");
-                            } else if (policyNow === "PROXY") {
-                              const node =
-                                status?.selectedProxy ||
-                                proxyGroup?.now ||
-                                companyName;
-                              const ms = await testProxyDelay(node);
-                              setCompanyCheck("ok");
-                              setCompanyCheckText(`策略·代理 ${ms} ms`);
-                            } else {
-                              // WG Endpoint is UDP, not HTTPS; probe company DNS via mixed-port.
-                              const ms = await checkCompany();
-                              setCompanyCheck("ok");
-                              setCompanyCheckText(`${ms} ms`);
-                            }
-                          } catch {
-                            setCompanyCheck("bad");
-                            setCompanyCheckText("异常");
-                          }
-                        } else {
-                          setCompanyCheck("idle");
-                          setCompanyCheckText(null);
-                        }
-                      } finally {
-                        setChecking(false);
-                      }
-                    })
-                  }
-                >
-                  {checking ? "检测中…" : "检测"}
-                </button>
-              </div>
-              <div className="meta-grid">
-                <div
-                  className={`meta-item ${
-                    airportCheck === "ok"
-                      ? "ok"
-                      : airportCheck === "bad"
-                        ? "bad"
-                        : ""
-                  }`}
-                >
-                  <div className="k">机场</div>
-                  <div className="v">
-                    {airportCheckText
-                      ? airportCheckText
-                      : status?.airportCount
-                        ? `${status.airportCount} 个 · 未检测`
-                        : "未导入"}
-                  </div>
-                </div>
-                <div
-                  className={`meta-item ${
-                    companyCheck === "ok"
-                      ? "ok"
-                      : companyCheck === "bad"
-                        ? "bad"
-                        : ""
-                  }`}
-                >
-                  <div className="k">公司 VPN</div>
-                  <div className="v">
-                    {companyCheckText
-                      ? companyCheckText
-                      : settingsPayload?.company?.enabled
-                        ? "已启用 · 未检测"
-                        : settingsPayload?.company
-                          ? "已关闭"
-                          : "未导入"}
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            <div className="card soft ip-card">
-              <div className="status-head">
-                <div className="title">当前 IP</div>
-                <button
-                  className="ghost linkish"
-                  type="button"
-                  onClick={() => {
-                    setIpModalOpen(true);
-                    if (!ipItems.length && !ipLoading) void refreshOutboundIp();
-                  }}
-                >
-                  详情
-                </button>
-              </div>
-              {status?.running && status.mixedPortBound === false && (
-                <div className="ip-warn">
-                  <div>
-                    端口 {status.mixedPort} 未被当前内核占用（可能被其他代理软件占用）。
-                    此时切节点不会改变真实出口。
-                  </div>
+              <div className="hero-controls">
+                <div className="seg compact">
                   <button
-                    className="secondary"
-                    type="button"
+                    className={proxyMode === "tun" ? "active" : ""}
                     disabled={busy}
                     onClick={() =>
                       void run(async () => {
-                        setStatus(await restartCore());
-                        await refreshSettings();
-                        await refreshProxies();
-                        await refreshOutboundIp();
+                        setStatus(await setProxyMode("tun"));
                       })
                     }
                   >
-                    重启内核并重绑端口
+                    TUN 模式
+                  </button>
+                  <button
+                    className={proxyMode === "system" ? "active" : ""}
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        setStatus(await setProxyMode("system"));
+                      })
+                    }
+                  >
+                    系统代理
                   </button>
                 </div>
-              )}
-              <div className="ip-chips">
-                {(ipItems.length
-                  ? ipItems
-                  : [
-                      { key: "local", label: "本机", hint: "局域网地址", value: "—" },
-                      {
-                        key: "direct",
-                        label: "直连",
-                        hint: status?.tunEnabled
-                          ? "TUN 开启时探测也可能被接管，仅供参考"
-                          : "不走系统代理的公网出口",
-                        value: "—",
-                      },
-                      { key: "proxy", label: "代理", hint: "经当前节点的公网 IP", value: "—" },
-                    ]
-                ).map((item) => (
-                  <button
-                    className="ip-chip"
-                    key={item.key}
-                    type="button"
-                    title={`${item.label}：${item.value}`}
-                    onClick={() => {
-                      setIpModalOpen(true);
-                      if (!ipItems.length && !ipLoading) void refreshOutboundIp();
-                    }}
-                  >
-                    <span className="k">{ipChipLabel(item.label)}</span>
-                    <span className="v">{shortIp(item.value)}</span>
-                  </button>
-                ))}
               </div>
             </div>
+          </header>
+          {error ? (
+            <div className="error">
+              <span>{error}</span>
+              {!status?.elevated && error.includes("管理员") ? (
+                <button
+                  className="secondary banner-action"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void run(async () => { await relaunchAsAdmin(); })}
+                >
+                  以管理员重启
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {notice ? (
+            <div className="notice">
+              <span>{notice}</span>
+              {!status?.elevated && notice.includes("管理员") ? (
+                <button
+                  className="secondary banner-action"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void run(async () => { await relaunchAsAdmin(); })}
+                >
+                  以管理员重启
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      )}
 
+      {tab !== "home" && error ? (
+        <div className="error">
+          <span>{error}</span>
+          {!status?.elevated && error.includes("管理员") ? (
             <button
-              className="policy kernel-item"
+              className="secondary banner-action"
               type="button"
-              onClick={() => setTab("kernel")}
+              disabled={busy}
+              onClick={() => void run(async () => { await relaunchAsAdmin(); })}
             >
-              <div>
-                <div className="title">内核设置</div>
-                <div className="desc">
-                  {kernelVersion} · 端口 {status?.mixedPort ?? "-"} ·{" "}
-                  {formatMemory(status?.memoryBytes)}
+              以管理员重启
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {tab !== "home" && notice ? <div className="notice">{notice}</div> : null}
+
+      <main className="content">
+        {tab === "home" && (() => {
+          const totalNodes = airports.reduce(
+            (sum, a) => sum + ((airportNodes[a.id]?.length || a.nodeCount) || 0),
+            0,
+          );
+          const nodeDelay = delays[currentNode];
+          const companyMeta = settingsPayload?.company || null;
+          const companyOn = !!companyMeta?.enabled;
+
+          const canTestNode =
+            !!status?.running &&
+            !!currentNode &&
+            currentNode !== "DIRECT" &&
+            currentNode !== "未选择节点";
+          const runNodeCheck = () => {
+            if (!canTestNode || nodeTesting) return;
+            setNodeTesting(true);
+            void (async () => {
+              try {
+                const ms = await testProxyDelay(currentNode);
+                setDelays((prev) => ({ ...prev, [currentNode]: ms }));
+              } catch {
+                setDelays((prev) => ({ ...prev, [currentNode]: "bad" }));
+              } finally {
+                setNodeTesting(false);
+              }
+            })();
+          };
+
+          return (
+          <div className="page page-home">
+            <div className="page-body stack">
+              <div className="speed-bar">
+                <div className="speed-cell">
+                  <div className="label">
+                    <span className="arrow up">↑</span>
+                    <span>上行速率</span>
+                  </div>
+                  <div className="value">{status?.running ? formatRate(upRate) : "—"}</div>
+                </div>
+                <div className="speed-divider" />
+                <div className="speed-cell">
+                  <div className="label">
+                    <span className="arrow down">↓</span>
+                    <span>下行速率</span>
+                  </div>
+                  <div className="value">{status?.running ? formatRate(downRate) : "—"}</div>
                 </div>
               </div>
-              <span className="chip">设置</span>
-            </button>
+
+              <div className="card node-hero-card">
+                <button
+                  className="node-hero-left"
+                  type="button"
+                  onClick={() => setTab("nodes")}
+                >
+                  <HeroNodeBadge name={currentNode} />
+                  <div className="node-hero-info">
+                    <div className="title">{currentNode}</div>
+                    <div className="desc">
+                      {airports.length
+                        ? `${airports.length} 个订阅 · ${totalNodes} 个节点`
+                        : "未导入订阅 · 点击前往添加"}
+                    </div>
+                  </div>
+                </button>
+                <button
+                  className={`chip company-check-chip ${
+                    nodeDelay === "bad"
+                      ? "bad"
+                      : typeof nodeDelay === "number" || proxyOn
+                        ? "ok"
+                        : ""
+                  }`}
+                  type="button"
+                  disabled={busy || nodeTesting}
+                  title={canTestNode ? "点击测试当前节点延迟" : "前往代理页选择节点"}
+                  onClick={() => {
+                    if (canTestNode) {
+                      runNodeCheck();
+                    } else {
+                      setTab("nodes");
+                    }
+                  }}
+                >
+                  {nodeTesting
+                    ? "测速中"
+                    : nodeDelay === "bad"
+                      ? "超时"
+                      : typeof nodeDelay === "number"
+                        ? `${nodeDelay} ms`
+                        : canTestNode
+                          ? "测速"
+                          : proxyOn
+                            ? "代理中"
+                            : "未开启"}
+                </button>
+              </div>
+
+              <div className="card company-hero-card">
+                <button
+                  className="company-hero-main"
+                  type="button"
+                  onClick={() => setCompanyModalOpen(true)}
+                >
+                  <div className={`company-hero-badge ${companyOn ? "on" : ""}`}>
+                    <svg
+                      width="17"
+                      height="17"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    </svg>
+                  </div>
+                  <div className="node-hero-info">
+                    <div className="title">公司 VPN</div>
+                    <div className="desc">
+                      {companyMeta
+                        ? companyOn
+                          ? companyMeta.domain || companyMeta.endpoint || "WireGuard 已启用"
+                          : "已关闭 · 点击查看配置"
+                        : "未导入 · 点击导入 WireGuard"}
+                    </div>
+                  </div>
+                </button>
+                <div className="company-hero-right">
+                  {companyMeta ? (
+                    <button
+                      className={`switch ${companyOn ? "on" : ""}`}
+                      type="button"
+                      disabled={busy}
+                      title={companyOn ? "关闭公司 VPN" : "开启公司 VPN"}
+                      onClick={() =>
+                        void run(async () => {
+                          await applySettingsPayload(await setCompanyEnabled(!companyOn));
+                        })
+                      }
+                    />
+                  ) : (
+                    <button
+                      className="chip ok"
+                      type="button"
+                      onClick={() => setCompanyModalOpen(true)}
+                    >
+                      导入
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="card soft ip-card">
+                <div className="status-head">
+                  <div className="title">当前出口</div>
+                  <button
+                    className="ghost linkish"
+                    type="button"
+                    onClick={() => setTab("kernel")}
+                  >
+                    内核 {formatMemory(status?.memoryBytes)} ›
+                  </button>
+                </div>
+                {status && !status.running && !status.starting && (
+                  <div className="ip-warn">
+                    <div>
+                      {status.lastError
+                        ? `内核未运行：${status.lastError}`
+                        : "内核当前未运行，请重新启动内核。"}
+                    </div>
+                    <button
+                      className="secondary"
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void run(async () => {
+                          setStatus(await restartCore());
+                          await refreshSettings();
+                          await refreshProxies();
+                          await refreshOutboundIp();
+                        })
+                      }
+                    >
+                      启动内核
+                    </button>
+                  </div>
+                )}
+                {status?.running && !status.starting && status.mixedPortBound === false && (
+                  <div className="ip-warn">
+                    <div>
+                      端口 {status.mixedPort} 未被当前内核占用（可能被其他代理软件占用）。
+                      此时切节点不会改变真实出口。
+                    </div>
+                    <button
+                      className="secondary"
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void run(async () => {
+                          setStatus(await restartCore());
+                          await refreshSettings();
+                          await refreshProxies();
+                          await refreshOutboundIp();
+                        })
+                      }
+                    >
+                      重启内核并重绑端口
+                    </button>
+                  </div>
+                )}
+                <div className="ip-chips">
+                  {(ipItems.length
+                    ? ipItems
+                    : [
+                        { key: "local", label: "本机", hint: "局域网地址", value: "—" },
+                        {
+                          key: "direct",
+                          label: "直连",
+                          hint: status?.tunEnabled
+                            ? "TUN 开启时探测也可能被接管，仅供参考"
+                            : "不走系统代理的公网出口",
+                          value: "—",
+                        },
+                        { key: "proxy", label: "代理", hint: "经当前节点的公网 IP", value: "—" },
+                      ]
+                  ).map((item) => (
+                    <button
+                      className="ip-chip"
+                      key={item.key}
+                      type="button"
+                      title={`${item.label}：${item.value}`}
+                      onClick={() => {
+                        setIpModalOpen(true);
+                        if (!ipItems.length && !ipLoading) void refreshOutboundIp();
+                      }}
+                    >
+                      <span className="k">{ipChipLabel(item.label)}</span>
+                      <span className="v">{shortIp(item.value)}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {tab === "kernel" && (
           <div className="page kernel-page">
@@ -1001,7 +1228,16 @@ function App() {
               </div>
             </div>
             <div className="page-body stack">
-            {status?.running && status.mixedPortBound === false ? (
+            {status && !status.running && !status.starting ? (
+              <div className="ip-warn">
+                <div>
+                  {status.lastError
+                    ? `内核未运行：${status.lastError}`
+                    : "内核当前未运行，请检查端口设置后点击下方「应用并重启内核」。"}
+                </div>
+              </div>
+            ) : null}
+            {status?.running && !status.starting && status.mixedPortBound === false ? (
               <div className="ip-warn">
                 <div>
                   当前混合端口 {status.mixedPort} 未绑定到本应用内核。请关闭占用该端口的其他代理，或改用下方空闲端口后「应用并重启内核」。
@@ -1261,7 +1497,6 @@ function App() {
                     bindAddress: kernelDraft.bindAddress.trim(),
                   };
                   await applySettingsPayload(await saveSettings(patch));
-                  setStatus(await getStatus());
                 })
               }
             >
@@ -1529,7 +1764,6 @@ function App() {
                     await selectProxyNode(name);
                     await refreshProxies();
                     await refreshStatus();
-                    await refreshOutboundIp();
                   })
                 }
               >
@@ -1546,14 +1780,15 @@ function App() {
                   }`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    void run(async () => {
+                    if (!status?.running || busy) return;
+                    void (async () => {
                       try {
                         const ms = await testProxyDelay(name);
                         setDelays((prev) => ({ ...prev, [name]: ms }));
                       } catch {
                         setDelays((prev) => ({ ...prev, [name]: "bad" }));
                       }
-                    });
+                    })();
                   }}
                 >
                   {delay === "bad"
@@ -1575,17 +1810,19 @@ function App() {
                   </p>
                   <button
                     className="secondary"
-                    disabled={busy || !(proxyGroup?.all || []).length}
+                    disabled={busy || !status?.running || !(proxyGroup?.all || []).length}
                     type="button"
                     onClick={() =>
                       void run(async () => {
                         const names = (proxyGroup?.all || []).filter((n) => n !== "DIRECT");
                         const results = await testProxyDelays(names);
-                        const next: Record<string, number | "bad"> = { ...delays };
-                        for (const item of results) {
-                          next[item.name] = item.delay ?? "bad";
-                        }
-                        setDelays(next);
+                        setDelays((prev) => {
+                          const next: Record<string, number | "bad"> = { ...prev };
+                          for (const item of results) {
+                            next[item.name] = item.delay ?? "bad";
+                          }
+                          return next;
+                        });
                       })
                     }
                   >
@@ -1750,47 +1987,159 @@ function App() {
         {tab === "logs" && (
           <div className="page page-logs">
             <div className="page-head">
-              <h2 className="page-title">实时日志</h2>
-              <div className="toolbar">
-                <input
-                  value={logFilter}
-                  onChange={(e) => setLogFilter(e.target.value)}
-                  placeholder="筛选过滤"
-                />
-                <select value={logLevel} onChange={(e) => setLogLevel(e.target.value)}>
-                  <option value="ALL">全部</option>
-                  <option value="INFO">INFO</option>
-                  <option value="WARN">WARN</option>
-                  <option value="ERROR">ERROR</option>
-                  <option value="DEBUG">DEBUG</option>
-                </select>
-                <button
-                  className="icon-ghost log-tool danger-icon"
-                  disabled={busy}
-                  title="清空"
-                  onClick={() =>
-                    void run(async () => {
-                      await clearLogs();
-                      setLogEntries([]);
-                    })
-                  }
-                >
-                  <TrashIcon />
-                </button>
-              </div>
-            </div>
-            <div className="page-body log-list">
-              {filteredLogs.map((item) => (
-                <div className="log-card" key={item.id}>
-                  <div className="head">
-                    <span className={`level lv-${item.level.toLowerCase()}`}>{item.level}</span>
-                    <span className="time">{item.time}</span>
-                  </div>
-                  <div className="body">{item.body}</div>
+              <div className="logs-head-row">
+                <div className="seg compact">
+                  <button
+                    className={logsView === "logs" ? "active" : ""}
+                    type="button"
+                    onClick={() => setLogsView("logs")}
+                  >
+                    实时日志
+                  </button>
+                  <button
+                    className={logsView === "connections" ? "active" : ""}
+                    type="button"
+                    onClick={() => {
+                      setLogsView("connections");
+                      if (status?.running) void refreshConnections();
+                    }}
+                  >
+                    活跃连接 ({connections.length})
+                  </button>
                 </div>
-              ))}
-              {!filteredLogs.length ? <p className="muted">暂无日志。</p> : null}
+              </div>
+              {logsView === "logs" ? (
+                <div className="toolbar">
+                  <input
+                    value={logFilter}
+                    onChange={(e) => setLogFilter(e.target.value)}
+                    placeholder="筛选过滤"
+                  />
+                  <select value={logLevel} onChange={(e) => setLogLevel(e.target.value)}>
+                    <option value="ALL">全部</option>
+                    <option value="INFO">INFO</option>
+                    <option value="WARN">WARN</option>
+                    <option value="ERROR">ERROR</option>
+                    <option value="FATAL">FATAL</option>
+                    <option value="DEBUG">DEBUG</option>
+                  </select>
+                  <button
+                    className="icon-ghost log-tool danger-icon"
+                    disabled={busy}
+                    title="清空日志"
+                    onClick={() =>
+                      void run(async () => {
+                        await clearLogs();
+                        setLogEntries([]);
+                      })
+                    }
+                  >
+                    <TrashIcon />
+                  </button>
+                </div>
+              ) : (
+                <div className="toolbar">
+                  <input
+                    value={connFilter}
+                    onChange={(e) => setConnFilter(e.target.value)}
+                    placeholder="搜索域名 / 进程 / 规则 / 出站"
+                  />
+                  <select
+                    value={connSort}
+                    onChange={(e) => setConnSort(e.target.value as "recent" | "traffic")}
+                  >
+                    <option value="recent">最新</option>
+                    <option value="traffic">按流量</option>
+                  </select>
+                  <button
+                    className="icon-ghost log-tool danger-icon"
+                    disabled={busy || !status?.running || !connections.length}
+                    title="断开全部连接"
+                    onClick={() =>
+                      void run(async () => {
+                        await closeConnections();
+                        setConnections([]);
+                        setNotice("已断开全部活跃连接");
+                      })
+                    }
+                  >
+                    <TrashIcon />
+                  </button>
+                </div>
+              )}
             </div>
+            {logsView === "logs" ? (
+              <div className="page-body log-list">
+                {filteredLogs.map((item) => (
+                  <div className="log-card" key={item.id}>
+                    <div className="head">
+                      <span className={`level lv-${item.level.toLowerCase()}`}>{item.level}</span>
+                      <span className="time">{item.time}</span>
+                    </div>
+                    <div className="body">{item.body}</div>
+                  </div>
+                ))}
+                {!filteredLogs.length ? <p className="muted">暂无日志。</p> : null}
+              </div>
+            ) : (
+              <div className="page-body log-list">
+                {filteredConnections.map((conn) => {
+                  const target = connectionTarget(conn);
+                  const net = (conn.metadata?.network || "tcp").toUpperCase();
+                  const proc = conn.metadata?.process?.trim();
+                  const chain = connectionChain(conn);
+                  const rule = connectionRule(conn);
+                  const isClosing = closingConnId === conn.id;
+                  return (
+                    <div className="conn-card" key={conn.id}>
+                      <div className="conn-top">
+                        <div className="conn-target" title={target}>
+                          <span className={`conn-proto proto-${net.toLowerCase()}`}>{net}</span>
+                          <span className="conn-host">{target}</span>
+                        </div>
+                        <button
+                          className="conn-close"
+                          type="button"
+                          disabled={busy || isClosing}
+                          title="断开此连接"
+                          onClick={() => {
+                            setClosingConnId(conn.id);
+                            void (async () => {
+                              try {
+                                await closeConnection(conn.id);
+                                setConnections((prev) => prev.filter((c) => c.id !== conn.id));
+                              } catch (e) {
+                                setError(errMessage(e));
+                              } finally {
+                                setClosingConnId(null);
+                              }
+                            })();
+                          }}
+                        >
+                          {isClosing ? "…" : "断开"}
+                        </button>
+                      </div>
+                      <div className="conn-meta">
+                        <span className="conn-chain">{chain}</span>
+                        {proc ? <span className="conn-proc">{proc}</span> : null}
+                        {rule ? <span className="conn-rule">{rule}</span> : null}
+                      </div>
+                      <div className="conn-foot">
+                        <span className="conn-traffic">
+                          ↑ {formatBytes(conn.upload || 0)} · ↓ {formatBytes(conn.download || 0)}
+                        </span>
+                        <span className="time">{formatDuration(conn.start)}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+                {!filteredConnections.length ? (
+                  <p className="muted">
+                    {status?.running ? "当前没有活跃连接。" : "内核未运行。"}
+                  </p>
+                ) : null}
+              </div>
+            )}
           </div>
         )}
 
@@ -1802,9 +2151,37 @@ function App() {
             <div className="page-body stack">
               <div className="setting-row">
                 <div>
+                  <div className="label">运行权限</div>
+                  <div className="desc">
+                    {status?.elevated
+                      ? "当前为管理员权限（支持 TUN 模式与管理员自启）"
+                      : "当前为普通权限（开启 TUN 需以管理员身份重启）"}
+                  </div>
+                </div>
+                {status?.elevated ? (
+                  <span className="chip ok">管理员</span>
+                ) : (
+                  <button
+                    className="secondary"
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        await relaunchAsAdmin();
+                      })
+                    }
+                  >
+                    以管理员重启
+                  </button>
+                )}
+              </div>
+              <div className="setting-row">
+                <div>
                   <div className="label">开机自启</div>
                   <div className="desc">
-                    登录后以管理员权限启动（需当前已是管理员；用于 TUN）
+                    {status?.elevated
+                      ? "登录后以管理员权限自动启动（支持 TUN）"
+                      : "登录后自动启动（系统代理模式；如需 TUN 自启请先以管理员重启）"}
                   </div>
                 </div>
                 <button
@@ -1816,6 +2193,47 @@ function App() {
                     })
                   }
                 />
+              </div>
+              <div className="setting-row">
+                <div>
+                  <div className="label">刷新活跃连接</div>
+                  <div className="desc">
+                    断开当前全部连接，切换网络或休眠唤醒异常时可立即恢复
+                  </div>
+                </div>
+                <button
+                  className="secondary"
+                  type="button"
+                  disabled={busy || !status?.running}
+                  onClick={() =>
+                    void run(async () => {
+                      await closeConnections();
+                      setNotice("已断开全部活跃连接");
+                    })
+                  }
+                >
+                  刷新
+                </button>
+              </div>
+              <div className="setting-row">
+                <div>
+                  <div className="label">数据目录</div>
+                  <div className="desc">
+                    {status?.dataDir || "存放配置、订阅缓存与运行日志"}
+                  </div>
+                </div>
+                <button
+                  className="secondary"
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      await openDataDir();
+                    })
+                  }
+                >
+                  打开
+                </button>
               </div>
             </div>
             <button
@@ -1856,15 +2274,17 @@ function App() {
               <button
                 className="secondary"
                 type="button"
-                disabled={busy}
+                disabled={busy || !status?.running}
                 onClick={() =>
                   void run(async () => {
                     const nodes = airportNodes[manageAirport.id] || [];
                     if (nodes.length) {
                       const results = await testProxyDelays(nodes);
-                      const next: Record<string, number | "bad"> = { ...delays };
-                      for (const r of results) next[r.name] = r.delay ?? "bad";
-                      setDelays(next);
+                      setDelays((prev) => {
+                        const next: Record<string, number | "bad"> = { ...prev };
+                        for (const r of results) next[r.name] = r.delay ?? "bad";
+                        return next;
+                      });
                     }
                     setManageAirport(null);
                   })
@@ -2024,7 +2444,8 @@ function App() {
             className={`tab ${tab === id ? "active" : ""}`}
             onClick={() => setTab(id)}
           >
-            {label}
+            <TabIcon id={id} />
+            <span>{label}</span>
           </button>
         ))}
       </nav>
@@ -2222,8 +2643,6 @@ function App() {
                   void run(async () => {
                     const next = !settingsPayload?.company?.enabled;
                     await applySettingsPayload(await setCompanyEnabled(next));
-                    setCompanyCheck("idle");
-                    setCompanyCheckText(null);
                   })
                 }
               />
@@ -2239,10 +2658,7 @@ function App() {
                       filters: [{ name: "WireGuard", extensions: ["conf", "txt"] }],
                     });
                     if (typeof selected !== "string") return;
-                    const confText = await readTextFile(selected);
-                    await applySettingsPayload(await enableCompanyFromConf(confText));
-                    setCompanyCheck("idle");
-                    setCompanyCheckText(null);
+                    await applySettingsPayload(await enableCompanyFromFile(selected));
                   })
                 }
               >
@@ -2255,8 +2671,6 @@ function App() {
                   onClick={() =>
                     void run(async () => {
                       await applySettingsPayload(await clearCompanyWg());
-                      setCompanyCheck("idle");
-                      setCompanyCheckText(null);
                     })
                   }
                 >

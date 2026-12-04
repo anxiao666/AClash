@@ -74,13 +74,25 @@ pub struct CompanyMeta {
 
 impl From<&CompanyProfile> for CompanyMeta {
     fn from(p: &CompanyProfile) -> Self {
-        let mut domains = vec![p.domain.clone()];
-        domains.extend(p.custom_company.clone());
+        let mut domains = Vec::new();
+        if !p.domain.trim().is_empty() {
+            domains.push(p.domain.clone());
+        }
+        for d in &p.custom_company {
+            if !d.trim().is_empty() && !domains.iter().any(|x| x == d) {
+                domains.push(d.clone());
+            }
+        }
+        let dns_servers = if p.dns.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![p.dns.clone()]
+        };
         Self {
             enabled: p.enabled && !p.private_key.is_empty() && !p.public_key.is_empty(),
             domains,
             cidrs: p.cidrs.clone(),
-            dns_servers: vec![p.dns.clone()],
+            dns_servers,
             endpoint: format!("{}:{}", p.server, p.port),
             imported_at: p.updated_at.clone(),
             conflict_ips: p.conflict_ips.clone(),
@@ -142,6 +154,17 @@ pub fn clear_profile() -> AppResult<()> {
     Ok(())
 }
 
+pub fn is_default_route_cidr(cidr: &str) -> bool {
+    let trimmed = cidr.trim();
+    trimmed == "0.0.0.0/0" || trimmed == "::/0"
+}
+
+/// Enable company VPN from a WireGuard .conf file path.
+pub fn enable_from_file(path: &str) -> AppResult<CompanyProfile> {
+    let raw = std::fs::read_to_string(path)?;
+    enable_from_conf(&raw)
+}
+
 /// Enable company VPN from a WireGuard .conf.
 /// Domain comes from DNS search domains or Endpoint host; CIDRs from AllowedIPs.
 pub fn enable_from_conf(raw: &str) -> AppResult<CompanyProfile> {
@@ -172,16 +195,29 @@ pub fn enable_from_keys(
     mtu: Option<u16>,
     persistent_keepalive: Option<u16>,
 ) -> AppResult<CompanyProfile> {
-    let mut profile = load_profile().unwrap_or_else(|_| default_profile());
+    // Always rebuild from a clean profile so re-importing never leaves stale
+    // DNS, client_ip, CIDRs, or search domains from a previous config.
+    let prev_name = load_profile()
+        .ok()
+        .map(|p| p.name)
+        .filter(|n| !n.trim().is_empty());
+    let mut profile = default_profile();
+    if let Some(name) = prev_name {
+        profile.name = name;
+    }
+
     profile.private_key = private_key.trim().to_string();
     profile.public_key = public_key.trim().to_string();
     profile.pre_shared_key = pre_shared_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    if let Some(ip) = client_ip {
-        let ip = ip.split('/').next().unwrap_or(&ip).trim().to_string();
-        if !ip.is_empty() && !ip.contains(':') {
-            profile.client_ip = ip;
+    if let Some(addr_raw) = client_ip {
+        for part in addr_raw.split(',') {
+            let ip = part.split('/').next().unwrap_or("").trim();
+            if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                profile.client_ip = ip.to_string();
+                break;
+            }
         }
     }
     if let Some(ep) = endpoint.as_deref().and_then(parse_endpoint) {
@@ -197,7 +233,12 @@ pub fn enable_from_keys(
     }
     if !allowed_ips.is_empty() {
         profile.allowed_ips = allowed_ips.clone();
-        profile.cidrs = allowed_ips;
+        // Exclude catch-all default routes (0.0.0.0/0, ::/0) from split-routing rules
+        // so importing a full-tunnel WireGuard conf does not hijack all internet/LAN traffic.
+        profile.cidrs = allowed_ips
+            .into_iter()
+            .filter(|c| !is_default_route_cidr(c))
+            .collect();
     }
     profile.mtu = mtu;
     profile.persistent_keepalive = persistent_keepalive;
@@ -222,12 +263,20 @@ pub fn enable_from_keys(
     if profile.private_key.is_empty() || profile.public_key.is_empty() {
         return Err(AppError::from("PrivateKey / PublicKey 不能为空"));
     }
+    if profile.client_ip.trim().is_empty() {
+        return Err(AppError::from(
+            "配置缺少有效的客户端 IPv4 地址（Interface.Address）",
+        ));
+    }
     if profile.server.trim().is_empty() || profile.port == 0 {
         return Err(AppError::from("配置缺少 Endpoint"));
     }
-    if profile.domain.trim().is_empty() && profile.cidrs.is_empty() {
+    if profile.domain.trim().is_empty()
+        && profile.cidrs.is_empty()
+        && profile.dns.trim().is_empty()
+    {
         return Err(AppError::from(
-            "配置缺少可识别的公司域名（DNS / Endpoint）和 AllowedIPs",
+            "配置缺少可识别的公司域名（DNS / Endpoint）和内网网段（AllowedIPs）",
         ));
     }
     profile.enabled = true;
@@ -342,12 +391,12 @@ fn parse_keys(raw: &str) -> AppResult<WgKeys> {
     let mut draft = WgKeys::default();
     let mut section = String::new();
     for line in raw.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
+        let line = line.split(&['#', ';'][..]).next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].to_ascii_lowercase();
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -358,9 +407,25 @@ fn parse_keys(raw: &str) -> AppResult<WgKeys> {
         match (section.as_str(), key.as_str()) {
             ("interface", "privatekey") => draft.private_key = Some(value.to_string()),
             ("interface", "address") => {
-                draft.address = value.split(',').next().map(|s| s.trim().to_string());
+                if let Some(prev) = draft.address.as_mut() {
+                    if !value.is_empty() {
+                        prev.push(',');
+                        prev.push_str(value);
+                    }
+                } else {
+                    draft.address = Some(value.to_string());
+                }
             }
-            ("interface", "dns") => draft.dns = Some(value.to_string()),
+            ("interface", "dns") => {
+                if let Some(prev) = draft.dns.as_mut() {
+                    if !value.is_empty() {
+                        prev.push(',');
+                        prev.push_str(value);
+                    }
+                } else {
+                    draft.dns = Some(value.to_string());
+                }
+            }
             ("interface", "mtu") => {
                 draft.mtu = value.parse::<u16>().ok().filter(|v| *v >= 576);
             }

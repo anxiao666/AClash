@@ -204,9 +204,6 @@ impl AppSettings {
         settings.migrate_proxy_fields();
         settings.sync_tun_flag();
         settings.normalize_policies();
-        for airport in &mut settings.airports {
-            airport.enabled = true;
-        }
         Ok(settings)
     }
 
@@ -222,8 +219,7 @@ impl AppSettings {
     }
 
     pub fn enabled_airports(&self) -> Vec<&AirportProfile> {
-        // Subscriptions are always active; keep/remove instead of enable/disable.
-        self.airports.iter().collect()
+        self.airports.iter().filter(|a| a.enabled).collect()
     }
 
     pub fn normalize_policy_selection(raw: &str, fallback: &str) -> String {
@@ -257,6 +253,24 @@ impl AppSettings {
 
     pub fn system_proxy_active(&self) -> bool {
         self.proxy_enabled && self.proxy_mode == "system"
+    }
+
+    /// Host address that local apps / probes should dial to reach `mixed_port`.
+    pub fn local_proxy_host(&self) -> String {
+        let bind = self.bind_address.trim();
+        let host = bind.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if !self.allow_lan {
+                if ip.is_loopback() {
+                    return ip.to_string();
+                }
+                return "127.0.0.1".into();
+            }
+            if !ip.is_unspecified() {
+                return ip.to_string();
+            }
+        }
+        "127.0.0.1".into()
     }
 
     fn migrate_proxy_fields(&mut self) {
@@ -319,7 +333,36 @@ impl AppSettings {
             total: 0,
             expire: None,
         });
+        self.airport_url.clear();
+        self.airport_file_name = None;
+        if legacy_cache.exists() {
+            let _ = std::fs::remove_file(&legacy_cache);
+        }
         self.save()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppSettings;
+
+    #[test]
+    fn local_proxy_host_tracks_bind_address_and_allow_lan() {
+        let mut s = AppSettings::default();
+        assert_eq!(s.local_proxy_host(), "127.0.0.1");
+
+        s.allow_lan = true;
+        s.bind_address = "*".into();
+        assert_eq!(s.local_proxy_host(), "127.0.0.1");
+
+        s.bind_address = "192.168.1.50".into();
+        assert_eq!(s.local_proxy_host(), "192.168.1.50");
+
+        s.allow_lan = false;
+        assert_eq!(s.local_proxy_host(), "127.0.0.1");
+
+        s.bind_address = "[::1]".into();
+        assert_eq!(s.local_proxy_host(), "::1");
     }
 }

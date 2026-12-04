@@ -16,6 +16,7 @@ use crate::sysproxy;
 #[serde(rename_all = "camelCase")]
 pub struct StatusPayload {
     pub running: bool,
+    pub starting: bool,
     pub elevated: bool,
     pub tun_enabled: bool,
     pub proxy_enabled: bool,
@@ -34,6 +35,8 @@ pub struct StatusPayload {
     pub data_dir: String,
     pub version: Option<serde_json::Value>,
     pub memory_bytes: Option<u64>,
+    pub last_error: Option<String>,
+    pub startup_notice: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,8 +72,9 @@ async fn build_status(app: &AppHandle) -> AppResult<StatusPayload> {
     let settings_state = app.state::<SettingsState>();
     let core = app.state::<CoreState>();
     let settings = read_settings(&settings_state)?;
+    let starting = process::is_starting(&core);
     let running = process::is_running(&core);
-    let version = if running {
+    let version = if running && !starting {
         api::get_version(&settings).await.ok()
     } else {
         None
@@ -80,12 +84,15 @@ async fn build_status(app: &AppHandle) -> AppResult<StatusPayload> {
         paths::airport_profile_cache_path(&a.id)
             .map(|p| p.exists())
             .unwrap_or(false)
-    }) || paths::airport_cache_path()
-        .map(|p| p.exists())
-        .unwrap_or(false);
+    });
+
+    // Avoid spawning `netstat -ano` on every 2s UI status poll: if our child is alive
+    // and its controller API responded to `/version`, mixed-port is already active.
+    let mixed_port_bound = running && !starting && version.is_some();
 
     Ok(StatusPayload {
         running,
+        starting,
         elevated: elevated::is_elevated(),
         tun_enabled: settings.tun_enabled,
         proxy_enabled: settings.proxy_enabled,
@@ -93,7 +100,7 @@ async fn build_status(app: &AppHandle) -> AppResult<StatusPayload> {
         system_proxy: settings.system_proxy_active(),
         mixed_port: settings.mixed_port,
         external_controller: settings.external_controller.clone(),
-        mixed_port_bound: running && process::mixed_port_owned_by_core(app, settings.mixed_port),
+        mixed_port_bound,
         company_imported: company::load_configured()?.is_some(),
         company_enabled: company::load_enabled()?.is_some(),
         airport_configured,
@@ -102,41 +109,69 @@ async fn build_status(app: &AppHandle) -> AppResult<StatusPayload> {
         data_dir: paths::data_dir()?.to_string_lossy().to_string(),
         version,
         memory_bytes: process::core_memory_bytes(&core),
+        last_error: process::last_error(&core),
+        startup_notice: process::take_startup_notice(&core),
     })
 }
 
 fn apply_takeover(settings: &AppSettings) -> AppResult<()> {
-    sysproxy::set_enabled(settings.system_proxy_active(), settings.mixed_port)
+    let company_cidrs = company::load_enabled()
+        .ok()
+        .flatten()
+        .map(|c| c.cidrs)
+        .unwrap_or_default();
+    sysproxy::set_enabled_with_options(
+        settings.system_proxy_active(),
+        &settings.local_proxy_host(),
+        settings.mixed_port,
+        &company_cidrs,
+    )
 }
 
-async fn apply_proxy_change(
+async fn apply_proxy_transition<F>(
     app: &AppHandle,
     settings_state: &SettingsState,
-    old_tun: bool,
-) -> AppResult<StatusPayload> {
-    let settings = read_settings(settings_state)?;
-    apply_takeover(&settings)?;
-    if old_tun != settings.tun_enabled {
-        if settings.tun_enabled && !elevated::is_elevated() {
-            // roll back tun if somehow set without elevation
-            with_settings_mut(settings_state, |s| {
-                s.proxy_mode = "system".into();
-                s.sync_tun_flag();
-                Ok(())
-            })?;
-            let rolled = read_settings(settings_state)?;
-            apply_takeover(&rolled)?;
-            crate::sync_tray_icon(app, rolled.proxy_enabled);
-            return Err(AppError::from(
-                "开启 TUN 需要管理员权限，请以管理员身份重新启动 AClash。",
-            ));
-        }
-        process::restart_core(app, &read_settings(settings_state)?).await?;
-    } else if !process::is_running(&app.state::<CoreState>()) {
-        process::start_core(app, &settings)?;
-        process::wait_until_ready(&settings, 40).await?;
+    mutate: F,
+) -> AppResult<StatusPayload>
+where
+    F: FnOnce(&mut AppSettings) -> AppResult<()>,
+{
+    let core = app.state::<CoreState>();
+    let lock = core.lifecycle.lock().await;
+
+    let before = read_settings(settings_state)?;
+    let mut next = before.clone();
+    mutate(&mut next)?;
+    next.sync_tun_flag();
+
+    if next.tun_enabled && !elevated::is_elevated() {
+        return Err(AppError::from(
+            "开启 TUN 需要管理员权限，请以管理员身份重新启动 AClash。",
+        ));
     }
-    crate::sync_tray_icon(app, settings.proxy_enabled);
+
+    let running = process::is_running(&core);
+    if next.proxy_enabled {
+        if before.tun_enabled != next.tun_enabled {
+            process::restart_core_locked(app, &next, Some(&before), &lock).await?;
+        } else if !running {
+            process::start_core_locked(app, &next, &lock).await?;
+        }
+    } else if running && before.tun_enabled != next.tun_enabled {
+        // Leaving TUN while core is running: restart core so the TUN adapter is torn down.
+        process::restart_core_locked(app, &next, Some(&before), &lock).await?;
+    }
+
+    with_settings_mut(settings_state, |s| {
+        s.proxy_enabled = next.proxy_enabled;
+        s.proxy_mode = next.proxy_mode.clone();
+        s.sync_tun_flag();
+        Ok(())
+    })?;
+    let committed = read_settings(settings_state)?;
+    apply_takeover(&committed)?;
+    crate::sync_tray_icon(app, committed.proxy_enabled);
+    drop(lock);
     build_status(app).await
 }
 
@@ -162,59 +197,74 @@ pub async fn save_settings(
     settings_state: State<'_, SettingsState>,
     patch: AppSettings,
 ) -> AppResult<SettingsPayload> {
+    let core = app.state::<CoreState>();
+    let lock = core.lifecycle.lock().await;
+
+    // Read `before` inside the lifecycle lock so concurrent tray/rule changes are never clobbered.
     let before = read_settings(&settings_state)?;
     let old_tun = before.tun_enabled;
-    // Kernel page only: apply port/bind/DNS flags without clobbering
-    // policy groups, nodes, airports, or custom rules from a stale UI snapshot.
+
+    let mut next = before.clone();
+    let secret = if patch.secret.trim().is_empty() {
+        before.secret.clone()
+    } else {
+        patch.secret.clone()
+    };
+    next.mixed_port = patch.mixed_port;
+    next.socks_port = patch.socks_port;
+    next.http_port = patch.http_port;
+    next.external_controller = patch.external_controller.trim().to_string();
+    next.secret = secret;
+    next.allow_lan = patch.allow_lan;
+    next.ipv6 = patch.ipv6;
+    next.bind_address = patch.bind_address.trim().to_string();
+    next.normalize_policies();
+    next.sync_tun_flag();
+
+    process::validate_bind_address(&next.bind_address)?;
+    process::validate_ports_distinct(&next)?;
+    if next.tun_enabled && !elevated::is_elevated() {
+        return Err(AppError::from(
+            "开启 TUN 需要管理员权限，请以管理员身份重新启动 AClash。",
+        ));
+    }
+
+    let kernel_changed = before.mixed_port != next.mixed_port
+        || before.socks_port != next.socks_port
+        || before.http_port != next.http_port
+        || before.external_controller != next.external_controller
+        || before.secret != next.secret
+        || before.allow_lan != next.allow_lan
+        || before.ipv6 != next.ipv6
+        || before.bind_address != next.bind_address;
+    let core_healthy = process::is_running(&core)
+        && process::mixed_port_owned_by_core_async(&app, before.mixed_port).await;
+
+    if old_tun != next.tun_enabled || kernel_changed || !core_healthy {
+        // User-picked ports: do not silently relocate; automatically roll back core on failure.
+        let _ = process::restart_core_with_ports_locked(&app, &mut next, Some(&before), false, &lock)
+            .await?;
+    } else {
+        process::reload_config_locked(&app, &next, &lock).await?;
+    }
+
+    // Core is now healthy on `next`: commit settings and update system proxy atomically.
     with_settings_mut(&settings_state, |settings| {
-        let secret = if patch.secret.trim().is_empty() {
-            settings.secret.clone()
-        } else {
-            patch.secret.clone()
-        };
-        settings.mixed_port = patch.mixed_port;
-        settings.socks_port = patch.socks_port;
-        settings.http_port = patch.http_port;
-        settings.external_controller = patch.external_controller;
-        settings.secret = secret;
-        settings.allow_lan = patch.allow_lan;
-        settings.ipv6 = patch.ipv6;
-        settings.bind_address = patch.bind_address;
+        settings.mixed_port = next.mixed_port;
+        settings.socks_port = next.socks_port;
+        settings.http_port = next.http_port;
+        settings.external_controller = next.external_controller.clone();
+        settings.secret = next.secret.clone();
+        settings.allow_lan = next.allow_lan;
+        settings.ipv6 = next.ipv6;
+        settings.bind_address = next.bind_address.clone();
         settings.normalize_policies();
         settings.sync_tun_flag();
-        if settings.tun_enabled && !elevated::is_elevated() {
-            return Err(AppError::from(
-                "开启 TUN 需要管理员权限，请以管理员身份重新启动 AClash。",
-            ));
-        }
         Ok(())
     })?;
-
-    let mut settings = read_settings(&settings_state)?;
-    let kernel_changed = before.mixed_port != settings.mixed_port
-        || before.socks_port != settings.socks_port
-        || before.http_port != settings.http_port
-        || before.external_controller != settings.external_controller
-        || before.secret != settings.secret
-        || before.allow_lan != settings.allow_lan
-        || before.ipv6 != settings.ipv6
-        || before.bind_address != settings.bind_address;
-    apply_takeover(&settings)?;
-    if old_tun != settings.tun_enabled || kernel_changed {
-        // User-picked ports: do not silently relocate to another free port.
-        let _ = process::restart_core_with_ports(&app, &mut settings, false).await?;
-        with_settings_mut(&settings_state, |s| {
-            s.mixed_port = settings.mixed_port;
-            s.socks_port = settings.socks_port;
-            s.http_port = settings.http_port;
-            s.external_controller = settings.external_controller.clone();
-            Ok(())
-        })?;
-        let settings = read_settings(&settings_state)?;
-        apply_takeover(&settings)?;
-    } else {
-        process::reload_config(&app, &settings).await?;
-    }
+    let committed = read_settings(&settings_state)?;
+    apply_takeover(&committed)?;
+    drop(lock);
     get_settings(settings_state).await
 }
 
@@ -223,28 +273,37 @@ pub async fn start_core(
     app: AppHandle,
     settings_state: State<'_, SettingsState>,
 ) -> AppResult<StatusPayload> {
+    let core = app.state::<CoreState>();
+    let lock = core.lifecycle.lock().await;
+
     let mut settings = read_settings(&settings_state)?;
     if settings.tun_enabled && !elevated::is_elevated() {
         return Err(AppError::from(
             "开启 TUN 需要管理员权限，请以管理员身份重新启动 AClash。",
         ));
     }
-    let _ = process::prepare_ports(&mut settings, true)?;
-    with_settings_mut(&settings_state, |s| {
-        s.mixed_port = settings.mixed_port;
-        s.external_controller = settings.external_controller.clone();
-        Ok(())
-    })?;
+    let changed = process::start_core_with_ports_locked(&app, &mut settings, true, &lock).await?;
+    if changed {
+        with_settings_mut(&settings_state, |s| {
+            s.mixed_port = settings.mixed_port;
+            s.socks_port = settings.socks_port;
+            s.http_port = settings.http_port;
+            s.external_controller = settings.external_controller.clone();
+            Ok(())
+        })?;
+    }
     let settings = read_settings(&settings_state)?;
-    process::start_core(&app, &settings)?;
-    process::wait_until_ready(&settings, 40).await?;
     let _ = apply_takeover(&settings);
+    crate::sync_tray_icon(&app, settings.proxy_enabled);
+    drop(lock);
     build_status(&app).await
 }
 
 #[tauri::command]
 pub async fn stop_core(app: AppHandle) -> AppResult<StatusPayload> {
-    process::stop_core(&app)?;
+    let _ = sysproxy::disable();
+    process::stop_core(&app).await?;
+    crate::sync_tray_icon(&app, false);
     build_status(&app).await
 }
 
@@ -253,20 +312,32 @@ pub async fn restart_core(
     app: AppHandle,
     settings_state: State<'_, SettingsState>,
 ) -> AppResult<StatusPayload> {
-    let mut settings = read_settings(&settings_state)?;
+    let core = app.state::<CoreState>();
+    let lock = core.lifecycle.lock().await;
+
+    let before = read_settings(&settings_state)?;
+    let mut settings = before.clone();
     if settings.tun_enabled && !elevated::is_elevated() {
         return Err(AppError::from(
             "开启 TUN 需要管理员权限，请以管理员身份重新启动 AClash。",
         ));
     }
-    let _ = process::restart_core_with_ports(&app, &mut settings, true).await?;
-    with_settings_mut(&settings_state, |s| {
-        s.mixed_port = settings.mixed_port;
-        s.external_controller = settings.external_controller.clone();
-        Ok(())
-    })?;
+    let changed =
+        process::restart_core_with_ports_locked(&app, &mut settings, Some(&before), true, &lock)
+            .await?;
+    if changed {
+        with_settings_mut(&settings_state, |s| {
+            s.mixed_port = settings.mixed_port;
+            s.socks_port = settings.socks_port;
+            s.http_port = settings.http_port;
+            s.external_controller = settings.external_controller.clone();
+            Ok(())
+        })?;
+    }
     let settings = read_settings(&settings_state)?;
     let _ = apply_takeover(&settings);
+    crate::sync_tray_icon(&app, settings.proxy_enabled);
+    drop(lock);
     build_status(&app).await
 }
 
@@ -276,18 +347,16 @@ pub async fn set_proxy_enabled(
     settings_state: State<'_, SettingsState>,
     enabled: bool,
 ) -> AppResult<StatusPayload> {
-    let old_tun = read_settings(&settings_state)?.tun_enabled;
-    with_settings_mut(&settings_state, |settings| {
+    apply_proxy_transition(&app, &settings_state, |settings| {
         if enabled && settings.proxy_mode == "tun" && !elevated::is_elevated() {
             return Err(AppError::from(
                 "开启 TUN 需要管理员权限，请以管理员身份重新启动 AClash。",
             ));
         }
         settings.proxy_enabled = enabled;
-        settings.sync_tun_flag();
         Ok(())
-    })?;
-    apply_proxy_change(&app, &settings_state, old_tun).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -300,18 +369,16 @@ pub async fn set_proxy_mode(
     if mode != "system" && mode != "tun" {
         return Err(AppError::from("代理模式仅支持 system / tun"));
     }
-    let old_tun = read_settings(&settings_state)?.tun_enabled;
-    with_settings_mut(&settings_state, |settings| {
+    apply_proxy_transition(&app, &settings_state, |settings| {
         if mode == "tun" && settings.proxy_enabled && !elevated::is_elevated() {
             return Err(AppError::from(
                 "开启 TUN 需要管理员权限，请以管理员身份重新启动 AClash。",
             ));
         }
         settings.proxy_mode = mode;
-        settings.sync_tun_flag();
         Ok(())
-    })?;
-    apply_proxy_change(&app, &settings_state, old_tun).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -325,18 +392,16 @@ pub async fn set_tun(
             "开启 TUN 需要管理员权限，请以管理员身份重新启动 AClash。",
         ));
     }
-    let old_tun = read_settings(&settings_state)?.tun_enabled;
-    with_settings_mut(&settings_state, |settings| {
+    apply_proxy_transition(&app, &settings_state, |settings| {
         if enabled {
             settings.proxy_enabled = true;
             settings.proxy_mode = "tun".into();
         } else {
             settings.proxy_mode = "system".into();
         }
-        settings.sync_tun_flag();
         Ok(())
-    })?;
-    apply_proxy_change(&app, &settings_state, old_tun).await
+    })
+    .await
 }
 
 fn sync_selected_proxy(settings: &mut AppSettings, names: &[String]) {
@@ -480,10 +545,29 @@ pub async fn update_airport(
         return Err(AppError::from("没有可更新的机场订阅（需要带 URL 的配置）"));
     }
 
+    let mut updated_any = false;
+    let mut errors: Vec<String> = Vec::new();
+
     for profile in targets {
-        let (yaml, info) = airport::fetch_subscription(&profile.url).await?;
-        let proxies = airport::extract_proxies(&yaml)?;
-        airport::save_profile_cache(&profile.id, &yaml)?;
+        let fetched = match airport::fetch_subscription(&profile.url).await {
+            Ok(res) => res,
+            Err(e) => {
+                errors.push(format!("{}：{}", profile.name, e));
+                continue;
+            }
+        };
+        let (yaml, info) = fetched;
+        let proxies = match airport::extract_proxies(&yaml) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("{}：{}", profile.name, e));
+                continue;
+            }
+        };
+        if let Err(e) = airport::save_profile_cache(&profile.id, &yaml) {
+            errors.push(format!("{}：{}", profile.name, e));
+            continue;
+        }
         with_settings_mut(&settings_state, |settings| {
             if let Some(item) = settings.airports.iter_mut().find(|a| a.id == profile.id) {
                 item.node_count = proxies.len();
@@ -495,9 +579,18 @@ pub async fn update_airport(
             }
             Ok(())
         })?;
+        updated_any = true;
     }
 
-    refresh_selected_after_airports(&app, &settings_state).await?;
+    if updated_any {
+        refresh_selected_after_airports(&app, &settings_state).await?;
+    }
+    if !errors.is_empty() {
+        return Err(AppError::from(format!(
+            "部分订阅更新失败：{}",
+            errors.join("；")
+        )));
+    }
     get_settings(settings_state).await
 }
 
@@ -535,6 +628,7 @@ pub async fn set_airport_enabled(
 
 #[tauri::command]
 pub async fn rename_airport(
+    app: AppHandle,
     settings_state: State<'_, SettingsState>,
     id: String,
     name: String,
@@ -549,6 +643,7 @@ pub async fn rename_airport(
         }
         Ok(())
     })?;
+    refresh_selected_after_airports(&app, &settings_state).await?;
     get_settings(settings_state).await
 }
 
@@ -559,16 +654,39 @@ pub async fn enable_company_from_conf(
     conf_text: String,
 ) -> AppResult<SettingsPayload> {
     let profile = company::enable_from_conf(&conf_text)?;
+    commit_company_profile(&app, settings_state, &profile).await
+}
+
+#[tauri::command]
+pub async fn enable_company_from_file(
+    app: AppHandle,
+    settings_state: State<'_, SettingsState>,
+    path: String,
+) -> AppResult<SettingsPayload> {
+    let profile = company::enable_from_file(&path)?;
+    commit_company_profile(&app, settings_state, &profile).await
+}
+
+async fn commit_company_profile(
+    app: &AppHandle,
+    settings_state: State<'_, SettingsState>,
+    profile: &company::CompanyProfile,
+) -> AppResult<SettingsPayload> {
     with_settings_mut(&settings_state, |settings| {
         settings.company_imported = true;
-        settings.company_domains = vec![profile.domain.clone()];
+        settings.company_domains = if profile.domain.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![profile.domain.clone()]
+        };
         settings.company_cidrs_override = profile.cidrs.clone();
         settings.policy_company = profile.name.clone();
         Ok(())
     })?;
     let settings = read_settings(&settings_state)?;
     // Hot reload — full restart_core recreates TUN and can leave WG stuck.
-    process::reload_config(&app, &settings).await?;
+    process::reload_config(app, &settings).await?;
+    let _ = apply_takeover(&settings);
     get_settings(settings_state).await
 }
 
@@ -583,7 +701,11 @@ pub async fn set_company_enabled(
         // Keep "imported" true while keys remain on disk.
         settings.company_imported = company::has_keys(&profile);
         if enabled {
-            settings.company_domains = vec![profile.domain.clone()];
+            settings.company_domains = if profile.domain.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![profile.domain.clone()]
+            };
             settings.company_cidrs_override = profile.cidrs.clone();
             if settings.policy_company.trim().is_empty() {
                 settings.policy_company = profile.name.clone();
@@ -593,6 +715,7 @@ pub async fn set_company_enabled(
     })?;
     let settings = read_settings(&settings_state)?;
     process::reload_config(&app, &settings).await?;
+    let _ = apply_takeover(&settings);
     get_settings(settings_state).await
 }
 
@@ -609,6 +732,7 @@ pub async fn clear_company_wg(
     })?;
     let settings = read_settings(&settings_state)?;
     process::reload_config(&app, &settings).await?;
+    let _ = apply_takeover(&settings);
     get_settings(settings_state).await
 }
 
@@ -722,13 +846,13 @@ fn rule_targets(settings: &AppSettings, company_name: Option<&str>) -> Vec<Strin
     let mut targets = vec![
         "DIRECT".into(),
         "PROXY".into(),
-        POLICY_COMPANY.into(),
         POLICY_DOMESTIC.into(),
         POLICY_FOREIGN.into(),
         POLICY_FINAL.into(),
         "REJECT".into(),
     ];
     if let Some(name) = company_name {
+        targets.insert(2, POLICY_COMPANY.into());
         if !targets.iter().any(|t| t == name) {
             targets.push(name.to_string());
         }
@@ -846,6 +970,7 @@ pub async fn set_policy_group(
         return Err(AppError::from("出站不能为空"));
     }
 
+    let mut company_fallback: Option<String> = None;
     let selected = match group.as_str() {
         POLICY_COMPANY => {
             let company =
@@ -854,17 +979,30 @@ pub async fn set_policy_group(
             if !allowed.iter().any(|a| *a == selected_raw) {
                 return Err(AppError::from("公司策略仅支持：公司节点 / DIRECT / PROXY"));
             }
+            company_fallback = Some(company.name);
             selected_raw.clone()
         }
         POLICY_DOMESTIC | POLICY_FOREIGN | POLICY_FINAL => {
-            AppSettings::normalize_policy_selection(&selected_raw, "PROXY")
+            if selected_raw.eq_ignore_ascii_case("DIRECT") {
+                "DIRECT".into()
+            } else if selected_raw.eq_ignore_ascii_case("PROXY") {
+                "PROXY".into()
+            } else {
+                return Err(AppError::from("该策略组仅支持：DIRECT / PROXY"));
+            }
         }
         _ => return Err(AppError::from("策略组仅支持：公司 / 国内 / 国外 / Final")),
     };
 
     let settings = read_settings(&settings_state)?;
     let previous = match group.as_str() {
-        POLICY_COMPANY => settings.policy_company.clone(),
+        POLICY_COMPANY => {
+            if settings.policy_company.trim().is_empty() {
+                company_fallback.unwrap_or_else(|| "DIRECT".into())
+            } else {
+                settings.policy_company.clone()
+            }
+        }
         POLICY_DOMESTIC => settings.policy_domestic.clone(),
         POLICY_FOREIGN => settings.policy_foreign.clone(),
         POLICY_FINAL => settings.policy_final.clone(),
@@ -949,9 +1087,10 @@ pub async fn get_rules(settings_state: State<'_, SettingsState>) -> AppResult<Ru
                 // Skip runtime rows that duplicate an enabled custom rule.
                 let dup = settings.custom_rules.iter().any(|c| {
                     c.enabled
-                        && c.payload.eq_ignore_ascii_case(&payload)
                         && c.target == proxy
                         && normalize_rule_type(&c.rule_type) == normalize_rule_type(&rule_type)
+                        && normalized_rule_payload(&c.rule_type, &c.payload)
+                            == normalized_rule_payload(&rule_type, &payload)
                 });
                 if dup {
                     continue;
@@ -983,6 +1122,124 @@ pub struct CustomRuleInput {
     pub enabled: Option<bool>,
 }
 
+fn canonical_ipv4_cidr(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    let (ip_str, prefix) = match trimmed.split_once('/') {
+        Some((ip, p)) => (
+            ip.trim(),
+            p.trim()
+                .parse::<u32>()
+                .map_err(|_| AppError::from("IP-CIDR 掩码无效（需为 0–32）"))?,
+        ),
+        None => (trimmed, 32),
+    };
+    if prefix > 32 {
+        return Err(AppError::from("IP-CIDR 掩码需在 0–32 之间"));
+    }
+    let ip: std::net::Ipv4Addr = ip_str
+        .parse()
+        .map_err(|_| AppError::from("IP-CIDR 地址格式无效，例如 10.0.0.0/24"))?;
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    let net = std::net::Ipv4Addr::from(u32::from(ip) & mask);
+    Ok(format!("{net}/{prefix}"))
+}
+
+fn canonical_ipv6_cidr(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    let (ip_str, prefix) = match trimmed.split_once('/') {
+        Some((ip, p)) => (
+            ip.trim(),
+            p.trim()
+                .parse::<u32>()
+                .map_err(|_| AppError::from("IP-CIDR6 掩码无效（需为 0–128）"))?,
+        ),
+        None => (trimmed, 128),
+    };
+    if prefix > 128 {
+        return Err(AppError::from("IP-CIDR6 掩码需在 0–128 之间"));
+    }
+    let ip: std::net::Ipv6Addr = ip_str
+        .parse()
+        .map_err(|_| AppError::from("IP-CIDR6 地址格式无效，例如 2001:db8::/32"))?;
+    let mask = if prefix == 0 {
+        0u128
+    } else {
+        !0u128 << (128 - prefix)
+    };
+    let net = std::net::Ipv6Addr::from(u128::from(ip) & mask);
+    Ok(format!("{net}/{prefix}"))
+}
+
+fn validate_custom_rule_payload(rule_type: &str, raw: &str) -> AppResult<String> {
+    let payload = raw.trim();
+    if payload.is_empty() {
+        return Err(AppError::from("地址/匹配内容不能为空"));
+    }
+    if payload.contains(',')
+        || payload.contains('\n')
+        || payload.contains('\r')
+        || payload.chars().any(char::is_whitespace)
+    {
+        return Err(AppError::from("匹配内容不能包含逗号、空格或换行"));
+    }
+    match rule_type {
+        "DOMAIN" | "DOMAIN-SUFFIX" => {
+            if payload.contains("://") || payload.contains('/') || payload.contains(':') {
+                return Err(AppError::from(
+                    "域名规则只需填写域名本身（不要包含 http://、路径或端口）",
+                ));
+            }
+            let cleaned = payload.trim_start_matches('.').to_ascii_lowercase();
+            if cleaned.is_empty()
+                || cleaned.ends_with('.')
+                || !cleaned.contains('.')
+                || cleaned.contains("..")
+                || !cleaned
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            {
+                return Err(AppError::from("域名格式无效，例如 google.com"));
+            }
+            Ok(cleaned)
+        }
+        "DOMAIN-KEYWORD" => Ok(payload.to_ascii_lowercase()),
+        "IP-CIDR" => canonical_ipv4_cidr(payload),
+        "IP-CIDR6" => canonical_ipv6_cidr(payload),
+        _ => Err(AppError::from("不支持的规则类型")),
+    }
+}
+
+fn normalized_rule_payload(rule_type: &str, payload: &str) -> String {
+    match normalize_rule_type(rule_type) {
+        Some("IP-CIDR") => canonical_ipv4_cidr(payload).unwrap_or_else(|_| payload.trim().to_ascii_lowercase()),
+        Some("IP-CIDR6") => canonical_ipv6_cidr(payload).unwrap_or_else(|_| payload.trim().to_ascii_lowercase()),
+        _ => payload.trim().to_ascii_lowercase(),
+    }
+}
+
+async fn apply_custom_rules_with_rollback(
+    app: &AppHandle,
+    settings_state: &SettingsState,
+    before: Vec<CustomRule>,
+) -> AppResult<()> {
+    let settings = read_settings(settings_state)?;
+    if let Err(err) = process::reload_config(app, &settings).await {
+        let _ = with_settings_mut(settings_state, |s| {
+            s.custom_rules = before;
+            Ok(())
+        });
+        if let Ok(reverted) = read_settings(settings_state) {
+            let _ = process::reload_config(app, &reverted).await;
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn add_custom_rule(
     app: AppHandle,
@@ -992,15 +1249,39 @@ pub async fn add_custom_rule(
     let typ = normalize_rule_type(&input.rule_type)
         .ok_or_else(|| AppError::from("不支持的规则类型"))?
         .to_string();
-    let payload = input.payload.trim().to_string();
+    let payload = validate_custom_rule_payload(&typ, &input.payload)?;
     let target = input.target.trim().to_string();
-    if payload.is_empty() {
-        return Err(AppError::from("地址/匹配内容不能为空"));
-    }
     if target.is_empty() {
         return Err(AppError::from("出站不能为空"));
     }
+
+    let settings_snapshot = read_settings(&settings_state)?;
+    let company = company::load_enabled()?;
+    let company_name = company.as_ref().map(|c| c.name.as_str());
+    let mut allowed_targets = rule_targets(&settings_snapshot, company_name);
+    if let Ok(proxies) = airport::collect_enabled_proxies(&settings_snapshot) {
+        for name in airport::proxy_names(&proxies) {
+            if !allowed_targets.iter().any(|t| t == &name) {
+                allowed_targets.push(name);
+            }
+        }
+    }
+    if !allowed_targets.iter().any(|t| t == &target) {
+        return Err(AppError::from(format!(
+            "出站「{target}」当前不可用（如公司 VPN 未启用或节点不存在）"
+        )));
+    }
+
+    let before = settings_snapshot.custom_rules.clone();
     with_settings_mut(&settings_state, |settings| {
+        let duplicate = settings.custom_rules.iter().any(|r| {
+            normalize_rule_type(&r.rule_type) == Some(typ.as_str())
+                && normalized_rule_payload(&r.rule_type, &r.payload)
+                    == normalized_rule_payload(&typ, &payload)
+        });
+        if duplicate {
+            return Err(AppError::from("已存在相同的自定义规则"));
+        }
         settings.custom_rules.push(CustomRule {
             id: uuid::Uuid::new_v4().simple().to_string(),
             rule_type: typ,
@@ -1010,8 +1291,7 @@ pub async fn add_custom_rule(
         });
         Ok(())
     })?;
-    let settings = read_settings(&settings_state)?;
-    process::reload_config(&app, &settings).await?;
+    apply_custom_rules_with_rollback(&app, &settings_state, before).await?;
     get_rules(settings_state).await
 }
 
@@ -1022,6 +1302,7 @@ pub async fn set_custom_rule_enabled(
     id: String,
     enabled: bool,
 ) -> AppResult<RulesPayload> {
+    let before = read_settings(&settings_state)?.custom_rules;
     with_settings_mut(&settings_state, |settings| {
         let rule = settings
             .custom_rules
@@ -1031,8 +1312,7 @@ pub async fn set_custom_rule_enabled(
         rule.enabled = enabled;
         Ok(())
     })?;
-    let settings = read_settings(&settings_state)?;
-    process::reload_config(&app, &settings).await?;
+    apply_custom_rules_with_rollback(&app, &settings_state, before).await?;
     get_rules(settings_state).await
 }
 
@@ -1042,16 +1322,16 @@ pub async fn remove_custom_rule(
     settings_state: State<'_, SettingsState>,
     id: String,
 ) -> AppResult<RulesPayload> {
+    let before = read_settings(&settings_state)?.custom_rules;
     with_settings_mut(&settings_state, |settings| {
-        let before = settings.custom_rules.len();
+        let before_len = settings.custom_rules.len();
         settings.custom_rules.retain(|r| r.id != id);
-        if settings.custom_rules.len() == before {
+        if settings.custom_rules.len() == before_len {
             return Err(AppError::from("规则不存在"));
         }
         Ok(())
     })?;
-    let settings = read_settings(&settings_state)?;
-    process::reload_config(&app, &settings).await?;
+    apply_custom_rules_with_rollback(&app, &settings_state, before).await?;
     get_rules(settings_state).await
 }
 
@@ -1060,10 +1340,11 @@ pub async fn select_proxy_node(
     settings_state: State<'_, SettingsState>,
     name: String,
 ) -> AppResult<()> {
-    let selected = name.trim().to_string();
-    if selected.is_empty() {
+    if name.trim().is_empty() {
         return Err(AppError::from("节点名称不能为空"));
     }
+    // Preserve exact node name (some airport nodes contain leading/trailing spaces).
+    let selected = name;
     let settings = read_settings(&settings_state)?;
     let previous = settings.selected_proxy.clone();
 
@@ -1095,9 +1376,10 @@ pub async fn select_proxy_node(
         return Err(e);
     }
 
-    // Drop old TCP so subsequent traffic / IP checks use the new node.
+    // Drop only PROXY connections so new traffic uses the selected node without
+    // severing company VPN sessions or direct downloads.
     let settings = read_settings(&settings_state)?;
-    let _ = api::close_all_connections(&settings).await;
+    let _ = api::close_connections_for_group(&settings, "PROXY").await;
     Ok(())
 }
 
@@ -1116,16 +1398,42 @@ pub async fn close_connections(settings_state: State<'_, SettingsState>) -> AppR
 }
 
 #[tauri::command]
+pub async fn close_connection(
+    settings_state: State<'_, SettingsState>,
+    id: String,
+) -> AppResult<()> {
+    let settings = read_settings(&settings_state)?;
+    api::close_connection(&settings, &id).await
+}
+
+#[tauri::command]
 pub async fn read_logs(max_lines: Option<usize>) -> AppResult<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
     let path = paths::log_path()?;
     if !path.exists() {
         return Ok(String::new());
     }
-    let content = std::fs::read_to_string(path)?;
+    let mut file = std::fs::File::open(&path)?;
+    let len = file.metadata()?.len();
+    // Read only the trailing 256 KB so multi-megabyte log files never stall the UI.
+    const TAIL_BYTES: u64 = 256 * 1024;
+    let start = len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    // Strip any NUL bytes that could appear after a live truncation.
+    let raw = String::from_utf8_lossy(&buf).replace('\0', "");
+    // If we seeked into the middle of a line, drop the incomplete leading fragment.
+    let slice = if start > 0 {
+        raw.split_once('\n').map(|(_, rest)| rest).unwrap_or(&raw)
+    } else {
+        raw.as_str()
+    };
     let max_lines = max_lines.unwrap_or(300).max(50);
-    let lines: Vec<&str> = content.lines().collect();
+    let lines: Vec<&str> = slice.lines().collect();
     if lines.len() <= max_lines {
-        return Ok(content);
+        return Ok(slice.to_string());
     }
     Ok(lines[lines.len() - max_lines..].join("\n"))
 }
@@ -1140,14 +1448,27 @@ pub async fn open_data_dir(app: AppHandle) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub async fn read_text_file(path: String) -> AppResult<String> {
-    Ok(std::fs::read_to_string(path)?)
+pub async fn quit_app(app: AppHandle) -> AppResult<()> {
+    let _ = sysproxy::disable();
+    let _ = process::stop_core_sync(&app);
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn quit_app(app: AppHandle) -> AppResult<()> {
+pub async fn relaunch_as_admin(app: AppHandle) -> AppResult<()> {
+    if elevated::is_elevated() {
+        return Ok(());
+    }
+    // Release singleton lock so the newly elevated instance can start immediately;
+    // re-acquire it if the user cancels the UAC prompt.
+    crate::release_single_instance();
+    if let Err(err) = elevated::spawn_elevated_self() {
+        let _ = crate::ensure_single_instance();
+        return Err(err);
+    }
     let _ = sysproxy::disable();
-    let _ = process::stop_core(&app);
+    let _ = process::stop_core_sync(&app);
     app.exit(0);
     Ok(())
 }
@@ -1160,55 +1481,6 @@ pub async fn test_proxy_delay(
 ) -> AppResult<u32> {
     let settings = read_settings(&settings_state)?;
     api::proxy_delay(&settings, &name, 5000, url.as_deref()).await
-}
-
-/// Company VPN health check: TCP to company DNS (or domain:443) via mixed-port.
-/// Do not use HTTPS against the WireGuard Endpoint host — that is UDP, not a website.
-#[tauri::command]
-pub async fn check_company(settings_state: State<'_, SettingsState>) -> AppResult<u32> {
-    let settings = read_settings(&settings_state)?;
-    let profile = company::load_enabled()?.ok_or_else(|| AppError::from("未启用公司 VPN"))?;
-    let mut hosts: Vec<String> = Vec::new();
-    let push_host = |hosts: &mut Vec<String>, host: &str| {
-        let host = host.trim();
-        if !host.is_empty() && !hosts.iter().any(|h| h == host) {
-            hosts.push(host.to_string());
-        }
-    };
-    push_host(&mut hosts, &profile.dns);
-    for cidr in &profile.cidrs {
-        if let Some(ip) = cidr.split('/').next() {
-            let ip = ip.trim();
-            if ip.parse::<std::net::Ipv4Addr>().is_ok() {
-                if cidr.ends_with("/24") {
-                    if let Some((base, _)) = ip.rsplit_once('.') {
-                        push_host(&mut hosts, &format!("{base}.1"));
-                    }
-                }
-                if cidr.ends_with("/32") {
-                    push_host(&mut hosts, ip);
-                }
-            }
-        }
-        if hosts.len() >= 4 {
-            break;
-        }
-    }
-    if hosts.is_empty() {
-        return Err(AppError::from("公司配置缺少可探测的 DNS / 网段"));
-    }
-
-    // Prefer DNS/53 (TCP); fall back to 443 in case the resolver is UDP-only.
-    let mut last_err = AppError::from("公司网络探测失败");
-    for host in &hosts {
-        for port in [53_u16, 443] {
-            match api::socks5_connect_ms(settings.mixed_port, host, port, 4000).await {
-                Ok(ms) => return Ok(ms),
-                Err(e) => last_err = e,
-            }
-        }
-    }
-    Err(last_err)
 }
 
 #[derive(Debug, Serialize)]
@@ -1294,19 +1566,24 @@ pub struct OutboundIpPayload {
 
 #[tauri::command]
 pub async fn get_outbound_ip(
+    app: AppHandle,
     settings_state: State<'_, SettingsState>,
 ) -> AppResult<OutboundIpPayload> {
     let settings = read_settings(&settings_state)?;
-    let via_proxy = settings.proxy_enabled;
+    let core = app.state::<CoreState>();
+    let running = process::is_running(&core);
+    let via_proxy = settings.proxy_enabled && running;
     let mixed_port = settings.mixed_port;
+    let proxy_host = settings.local_proxy_host();
 
     let local = api::local_ipv4().unwrap_or_else(|| "—".into());
 
     let mut join_set = tokio::task::JoinSet::new();
+    let direct_host = proxy_host.clone();
     join_set.spawn(async move {
         (
             "direct",
-            api::fetch_outbound_ip(mixed_port, false)
+            api::fetch_outbound_ip(&direct_host, mixed_port, false)
                 .await
                 .unwrap_or_else(|_| "查询失败".into()),
         )
@@ -1315,7 +1592,7 @@ pub async fn get_outbound_ip(
         join_set.spawn(async move {
             (
                 "proxy",
-                api::fetch_outbound_ip(mixed_port, true)
+                api::fetch_outbound_ip(&proxy_host, mixed_port, true)
                     .await
                     .unwrap_or_else(|_| "查询失败".into()),
             )
@@ -1325,6 +1602,8 @@ pub async fn get_outbound_ip(
     let mut direct_value = "查询失败".to_string();
     let mut proxy_value = if via_proxy {
         "查询失败".to_string()
+    } else if !running {
+        "内核未运行".to_string()
     } else {
         "代理未开启".to_string()
     };
@@ -1380,6 +1659,48 @@ pub async fn set_autostart(enabled: bool) -> AppResult<bool> {
 #[tauri::command]
 pub async fn clear_logs() -> AppResult<()> {
     let path = paths::log_path()?;
-    std::fs::write(path, "")?;
+    if !path.exists() {
+        return Ok(());
+    }
+    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+    file.set_len(0)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rule_targets, validate_custom_rule_payload};
+    use crate::settings::{AppSettings, POLICY_COMPANY};
+
+    #[test]
+    fn validates_and_normalizes_custom_rule_payloads() {
+        assert_eq!(
+            validate_custom_rule_payload("DOMAIN-SUFFIX", ".Google.COM").unwrap(),
+            "google.com"
+        );
+        assert!(validate_custom_rule_payload("DOMAIN", "https://google.com").is_err());
+        assert!(validate_custom_rule_payload("DOMAIN", "a.com,b.com").is_err());
+        assert_eq!(
+            validate_custom_rule_payload("IP-CIDR", "10.0.0.5/24").unwrap(),
+            "10.0.0.0/24"
+        );
+        assert_eq!(
+            validate_custom_rule_payload("IP-CIDR", "1.2.3.4").unwrap(),
+            "1.2.3.4/32"
+        );
+        assert!(validate_custom_rule_payload("IP-CIDR", "1.2.3.4/33").is_err());
+        assert_eq!(
+            validate_custom_rule_payload("IP-CIDR6", "2001:0db8::1/32").unwrap(),
+            "2001:db8::/32"
+        );
+    }
+
+    #[test]
+    fn rule_targets_excludes_company_when_disabled() {
+        let s = AppSettings::default();
+        assert!(!rule_targets(&s, None).iter().any(|t| t == POLICY_COMPANY));
+        assert!(rule_targets(&s, Some("公司VPN"))
+            .iter()
+            .any(|t| t == POLICY_COMPANY));
+    }
 }

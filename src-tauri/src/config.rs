@@ -72,23 +72,47 @@ pub fn build_config(
     );
     root.insert(Value::from("geox-url"), Value::Mapping(geox));
 
-    // DNS
+    // Persist selected proxy & Fake-IP mappings across core reloads/restarts (matches Clash Party).
+    let mut profile = Mapping::new();
+    profile.insert(Value::from("store-selected"), Value::from(true));
+    profile.insert(Value::from("store-fake-ip"), Value::from(true));
+    root.insert(Value::from("profile"), Value::Mapping(profile));
+
+    // DNS — encrypted DoH + fallback to avoid UDP hijacking while keeping CN fast.
+    let doh_cn = vec![
+        Value::from("https://dns.alidns.com/dns-query"),
+        Value::from("https://doh.pub/dns-query"),
+    ];
+    let doh_foreign = vec![
+        Value::from("https://dns.cloudflare.com/dns-query"),
+        Value::from("https://dns.google/dns-query"),
+    ];
     let mut dns = Mapping::new();
     dns.insert(Value::from("enable"), Value::from(true));
     dns.insert(Value::from("ipv6"), Value::from(settings.ipv6));
     dns.insert(Value::from("enhanced-mode"), Value::from("fake-ip"));
     dns.insert(Value::from("fake-ip-range"), Value::from("198.18.0.1/16"));
+    dns.insert(Value::from("respect-rules"), Value::from(true));
     dns.insert(
         Value::from("default-nameserver"),
         Value::Sequence(vec![Value::from("223.5.5.5"), Value::from("119.29.29.29")]),
     );
-    dns.insert(
-        Value::from("nameserver"),
-        Value::Sequence(vec![Value::from("223.5.5.5"), Value::from("119.29.29.29")]),
-    );
+    dns.insert(Value::from("nameserver"), Value::Sequence(doh_cn.clone()));
     dns.insert(
         Value::from("proxy-server-nameserver"),
-        Value::Sequence(vec![Value::from("223.5.5.5"), Value::from("119.29.29.29")]),
+        Value::Sequence(doh_cn.clone()),
+    );
+    dns.insert(Value::from("fallback"), Value::Sequence(doh_foreign));
+    let mut fallback_filter = Mapping::new();
+    fallback_filter.insert(Value::from("geoip"), Value::from(true));
+    fallback_filter.insert(Value::from("geoip-code"), Value::from("CN"));
+    fallback_filter.insert(
+        Value::from("ipcidr"),
+        Value::Sequence(vec![Value::from("240.0.0.0/4"), Value::from("0.0.0.0/32")]),
+    );
+    dns.insert(
+        Value::from("fallback-filter"),
+        Value::Mapping(fallback_filter),
     );
 
     let mut fake_ip_filter = vec![
@@ -104,6 +128,11 @@ pub fn build_config(
         Value::from("*.msftncsi.com"),
     ];
 
+    let mut policy = Mapping::new();
+    policy.insert(
+        Value::from("geosite:cn,private"),
+        Value::Sequence(doh_cn),
+    );
     if let Some(c) = company {
         // Resolve the WireGuard endpoint with public DNS. Putting the company
         // suffix on the internal resolver deadlocks: the endpoint is under that
@@ -112,11 +141,10 @@ pub fn build_config(
         let server = c.server.trim();
         if !server.is_empty() && server.parse::<std::net::IpAddr>().is_err() {
             fake_ip_filter.insert(0, Value::from(server));
-            let mut policy = Mapping::new();
             policy.insert(Value::from(server), Value::from("223.5.5.5"));
-            dns.insert(Value::from("nameserver-policy"), Value::Mapping(policy));
         }
     }
+    dns.insert(Value::from("nameserver-policy"), Value::Mapping(policy));
     dns.insert(
         Value::from("fake-ip-filter"),
         Value::Sequence(fake_ip_filter),
@@ -136,6 +164,10 @@ pub fn build_config(
     if let Some(c) = company {
         if !c.conflict_ips.is_empty() {
             let mut routes = vec![Value::from("0.0.0.0/1"), Value::from("128.0.0.0/1")];
+            if settings.ipv6 {
+                routes.push(Value::from("::/1"));
+                routes.push(Value::from("8000::/1"));
+            }
             routes.extend(c.conflict_ips.iter().cloned().map(Value::from));
             tun.insert(Value::from("route-address"), Value::Sequence(routes));
         }
@@ -178,7 +210,7 @@ pub fn build_config(
         .iter()
         .filter(|p| {
             let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            !is_junk_node(name)
+            !airport::is_junk_node(name)
         })
         .cloned()
         .collect();
@@ -196,7 +228,7 @@ pub fn build_config(
                 .map(|s| s.to_string())
         })
         .filter(|n| company.map(|c| n != &c.name).unwrap_or(true))
-        .filter(|n| !is_junk_node(n))
+        .filter(|n| !airport::is_junk_node(n))
         .collect();
 
     let selected = settings
@@ -263,17 +295,53 @@ pub fn build_config(
     )));
     root.insert(Value::from("proxy-groups"), Value::Sequence(groups));
 
+    // Valid outbound targets in this generated config (prevents stale custom rules
+    // referencing removed nodes or disabled company VPN from breaking mihomo).
+    let mut valid_targets: std::collections::HashSet<String> = [
+        "DIRECT",
+        "REJECT",
+        "PROXY",
+        crate::settings::POLICY_DOMESTIC,
+        crate::settings::POLICY_FOREIGN,
+        crate::settings::POLICY_FINAL,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    for name in &names {
+        valid_targets.insert(name.clone());
+    }
+    if let Some(c) = company {
+        valid_targets.insert(crate::settings::POLICY_COMPANY.into());
+        valid_targets.insert(c.name.clone());
+    }
+
     // rules — user custom first, then company, then domestic/foreign/final policies
     let mut rules: Vec<Value> = Vec::new();
     for rule in &settings.custom_rules {
+        if !valid_targets.contains(rule.target.trim()) {
+            continue;
+        }
         if let Some(line) = rule.to_clash_line() {
             rules.push(Value::from(line));
         }
     }
     if let Some(c) = company {
         let company_policy = crate::settings::POLICY_COMPANY;
-        if !c.server.trim().is_empty() {
-            rules.push(Value::from(format!("DOMAIN,{},DIRECT", c.server.trim())));
+        let ep_server = c.server.trim();
+        if !ep_server.is_empty() {
+            if let Ok(ip) = ep_server.parse::<std::net::IpAddr>() {
+                match ip {
+                    std::net::IpAddr::V4(_) => {
+                        rules.push(Value::from(format!("IP-CIDR,{ip}/32,DIRECT,no-resolve")));
+                    }
+                    std::net::IpAddr::V6(_) => {
+                        rules.push(Value::from(format!("IP-CIDR6,{ip}/128,DIRECT,no-resolve")));
+                    }
+                }
+            } else {
+                rules.push(Value::from(format!("DOMAIN,{ep_server},DIRECT")));
+            }
         }
         if !c.domain.trim().is_empty() {
             rules.push(Value::from(format!(
@@ -292,19 +360,38 @@ pub fn build_config(
             }
         }
         for cidr in &c.cidrs {
-            if cidr.trim().is_empty() {
+            let cidr = cidr.trim();
+            if cidr.is_empty() || company::is_default_route_cidr(cidr) {
                 continue;
             }
             if cidr.contains(':') {
                 rules.push(Value::from(format!(
-                    "IP-CIDR6,{},{},no-resolve",
-                    cidr, company_policy
+                    "IP-CIDR6,{cidr},{company_policy},no-resolve"
                 )));
             } else {
                 rules.push(Value::from(format!(
-                    "IP-CIDR,{},{},no-resolve",
-                    cidr, company_policy
+                    "IP-CIDR,{cidr},{company_policy},no-resolve"
                 )));
+            }
+        }
+        let dns_ip = c.dns.trim();
+        if !dns_ip.is_empty() {
+            if let Ok(ip) = dns_ip.parse::<std::net::IpAddr>() {
+                // Only force private/CGNAT/ULA corporate DNS IPs through the company tunnel;
+                // public DNS (e.g. 223.5.5.5 / 8.8.8.8) must not be hijacked into WG.
+                if is_private_dns_ip(ip) {
+                    let dns_rule = match ip {
+                        std::net::IpAddr::V4(_) => {
+                            format!("IP-CIDR,{ip}/32,{company_policy},no-resolve")
+                        }
+                        std::net::IpAddr::V6(_) => {
+                            format!("IP-CIDR6,{ip}/128,{company_policy},no-resolve")
+                        }
+                    };
+                    if !rules.iter().any(|r| r.as_str() == Some(dns_rule.as_str())) {
+                        rules.push(Value::from(dns_rule));
+                    }
+                }
             }
         }
         for d in &c.custom_direct {
@@ -328,17 +415,19 @@ pub fn build_config(
     }
 
     // Avoid GEOIP,private: it can swallow fake-ip (198.18.0.0/16) and force DIRECT.
-    for cidr in [
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "224.0.0.0/4",
-        "240.0.0.0/4",
-    ] {
-        rules.push(Value::from(format!("IP-CIDR,{cidr},DIRECT,no-resolve")));
+    if settings.lan_direct {
+        for cidr in [
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+        ] {
+            rules.push(Value::from(format!("IP-CIDR,{cidr},DIRECT,no-resolve")));
+        }
     }
     // Force IP echo hosts through PROXY so home "代理出口" tracks the selected node.
     for host in [
@@ -409,11 +498,14 @@ pub fn build_config(
     Ok(out)
 }
 
-fn is_junk_node(name: &str) -> bool {
-    let keys = [
-        "剩余", "到期", "过期", "重置", "流量", "官网", "套餐", "客服", "公告",
-    ];
-    keys.iter().any(|k| name.contains(k))
+fn is_private_dns_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || (a == 100 && (64..=127).contains(&b))
+        }
+        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
 }
 
 fn policy_select_group(name: &str, selected: &str, order: &[&str]) -> Mapping {
@@ -466,19 +558,86 @@ fn wireguard_proxy_value(c: &CompanyProfile) -> Value {
             Value::from(keepalive as i64),
         );
     }
-    map.insert(Value::from("remote-dns-resolve"), Value::from(true));
-    map.insert(
-        Value::from("dns"),
-        Value::Sequence(vec![Value::from(c.dns.clone())]),
-    );
+    if !c.dns.trim().is_empty() {
+        map.insert(Value::from("remote-dns-resolve"), Value::from(true));
+        map.insert(
+            Value::from("dns"),
+            Value::Sequence(vec![Value::from(c.dns.trim().to_string())]),
+        );
+    }
     let allowed_ips = if c.allowed_ips.is_empty() {
         &c.cidrs
     } else {
         &c.allowed_ips
     };
-    map.insert(
-        Value::from("allowed-ips"),
-        Value::Sequence(allowed_ips.iter().cloned().map(Value::from).collect()),
-    );
+    if !allowed_ips.is_empty() {
+        map.insert(
+            Value::from("allowed-ips"),
+            Value::Sequence(allowed_ips.iter().cloned().map(Value::from).collect()),
+        );
+    }
     Value::Mapping(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_config;
+    use crate::company;
+    use crate::settings::{AppSettings, CustomRule};
+
+    #[test]
+    fn skips_invalid_custom_rule_targets_and_handles_company_edge_cases() {
+        let mut settings = AppSettings::default();
+        settings.lan_direct = false;
+        settings.custom_rules.push(CustomRule {
+            id: "1".into(),
+            rule_type: "DOMAIN-SUFFIX".into(),
+            payload: "corp.local".into(),
+            target: "公司".into(),
+            enabled: true,
+        });
+        settings.custom_rules.push(CustomRule {
+            id: "2".into(),
+            rule_type: "DOMAIN-SUFFIX".into(),
+            payload: "example.com".into(),
+            target: "PROXY".into(),
+            enabled: true,
+        });
+
+        // Without company VPN, rule targeting "公司" must be skipped.
+        let yaml_no_company = build_config(&settings, &[], None).expect("config without company");
+        assert!(!yaml_no_company.contains("corp.local"));
+        assert!(yaml_no_company.contains("DOMAIN-SUFFIX,example.com,PROXY"));
+        assert!(!yaml_no_company.contains("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
+
+        // With company VPN having IP endpoint, empty DNS, and 0.0.0.0/0 in cidrs.
+        let mut prof = company::default_profile();
+        prof.enabled = true;
+        prof.private_key = "priv".into();
+        prof.public_key = "pub".into();
+        prof.client_ip = "10.20.0.2".into();
+        prof.server = "203.0.113.10".into();
+        prof.port = 51820;
+        prof.dns = String::new();
+        prof.cidrs = vec!["0.0.0.0/0".into(), "10.30.0.0/24".into()];
+        prof.allowed_ips = vec!["0.0.0.0/0".into()];
+
+        let yaml_with_company =
+            build_config(&settings, &[], Some(&prof)).expect("config with company");
+        assert!(yaml_with_company.contains("IP-CIDR,203.0.113.10/32,DIRECT,no-resolve"));
+        assert!(!yaml_with_company.contains("DOMAIN,203.0.113.10,DIRECT"));
+        assert!(!yaml_with_company.contains("IP-CIDR,0.0.0.0/0,公司"));
+        assert!(yaml_with_company.contains("IP-CIDR,10.30.0.0/24,公司,no-resolve"));
+        assert!(!yaml_with_company.contains("remote-dns-resolve"));
+        assert!(yaml_with_company.contains("DOMAIN-SUFFIX,corp.local,公司"));
+
+        // Public DNS must NOT be hijacked into company tunnel; private DNS should be routed to company.
+        prof.dns = "223.5.5.5".into();
+        let yaml_pub_dns = build_config(&settings, &[], Some(&prof)).expect("public dns config");
+        assert!(!yaml_pub_dns.contains("IP-CIDR,223.5.5.5/32,公司"));
+
+        prof.dns = "10.20.0.53".into();
+        let yaml_priv_dns = build_config(&settings, &[], Some(&prof)).expect("private dns config");
+        assert!(yaml_priv_dns.contains("IP-CIDR,10.20.0.53/32,公司,no-resolve"));
+    }
 }

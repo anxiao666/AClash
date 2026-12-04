@@ -14,16 +14,54 @@ pub struct SubUserInfo {
     pub expire: Option<i64>,
 }
 
+pub fn is_junk_node(name: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "剩余", "到期", "过期", "重置", "流量", "官网", "套餐", "客服", "公告",
+    ];
+    KEYS.iter().any(|k| name.contains(k))
+}
+
 pub async fn fetch_subscription(url: &str) -> AppResult<(String, SubUserInfo)> {
-    let client = reqwest::Client::builder()
-        .user_agent("AClash/0.1")
-        .gzip(true)
-        .build()?;
-    let response = client.get(url).send().await?.error_for_status()?;
-    let info = parse_userinfo_headers(response.headers());
-    let bytes = response.bytes().await?;
-    let yaml = decode_subscription_bytes(&bytes)?;
-    Ok((yaml, info))
+    let parsed = url::Url::parse(url).map_err(|_| AppError::from("机场订阅链接格式无效"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(AppError::from("机场订阅链接仅支持 http:// 或 https://"));
+    }
+
+    async fn fetch_once(url: &str, direct: bool) -> AppResult<(String, SubUserInfo)> {
+        let mut builder = reqwest::Client::builder()
+            .user_agent("clash.meta AClash/1.0")
+            .gzip(true)
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(25));
+        if direct {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build()?;
+        let response = client.get(url).send().await?.error_for_status()?;
+        let info = parse_userinfo_headers(response.headers());
+        let bytes = response.bytes().await?;
+        let yaml = decode_subscription_bytes(&bytes)?;
+        Ok((yaml, info))
+    }
+
+    match fetch_once(url, false).await {
+        Ok(res) => Ok(res),
+        Err(first_err) => {
+            // Only fall back to direct connection on transport/proxy/timeout errors;
+            // skip retrying for HTTP 4xx/5xx or invalid YAML responses.
+            let should_retry_direct = matches!(
+                &first_err,
+                AppError::Http(e) if !e.is_status() && (e.is_connect() || e.is_timeout() || e.is_request())
+            );
+            if !should_retry_direct {
+                return Err(first_err);
+            }
+            match fetch_once(url, true).await {
+                Ok(res) => Ok(res),
+                Err(_) => Err(first_err),
+            }
+        }
+    }
 }
 
 fn parse_userinfo_headers(headers: &reqwest::header::HeaderMap) -> SubUserInfo {
@@ -66,10 +104,6 @@ pub fn decode_subscription_bytes(bytes: &[u8]) -> AppResult<String> {
         }
     }
 
-    if looks_like_yaml(trimmed) {
-        return Ok(trimmed.to_string());
-    }
-
     Err(AppError::from(
         "订阅内容不是 Clash/Mihomo YAML（明文或 Base64）",
     ))
@@ -88,8 +122,10 @@ pub fn extract_proxies(yaml_text: &str) -> AppResult<Vec<Value>> {
 
     let mut out = Vec::new();
     for proxy in proxies {
-        if proxy.get("name").and_then(|v| v.as_str()).is_some() {
-            out.push(proxy.clone());
+        if let Some(name) = proxy.get("name").and_then(|v| v.as_str()) {
+            if !name.trim().is_empty() && !is_junk_node(name) {
+                out.push(proxy.clone());
+            }
         }
     }
     if out.is_empty() {
@@ -135,25 +171,15 @@ pub fn collect_enabled_proxies(settings: &AppSettings) -> AppResult<Vec<Value>> 
     let mut used_names: HashSet<String> = HashSet::new();
 
     for profile in settings.enabled_airports() {
-        let Some(yaml) = load_profile_cache(&profile.id)? else {
+        let Ok(Some(yaml)) = load_profile_cache(&profile.id) else {
             continue;
         };
-        let proxies = extract_proxies(&yaml)?;
+        let Ok(proxies) = extract_proxies(&yaml) else {
+            continue;
+        };
         for proxy in proxies {
             let renamed = uniquify_proxy(proxy, &profile.name, &mut used_names);
             merged.push(renamed);
-        }
-    }
-
-    if merged.is_empty() {
-        let legacy = paths::airport_cache_path()?;
-        if legacy.exists() {
-            let yaml = std::fs::read_to_string(legacy)?;
-            let proxies = extract_proxies(&yaml)?;
-            for proxy in proxies {
-                let renamed = uniquify_proxy(proxy, "机场", &mut used_names);
-                merged.push(renamed);
-            }
         }
     }
 
@@ -167,12 +193,14 @@ pub fn nodes_by_airport(settings: &AppSettings) -> AppResult<Vec<(String, Vec<St
 
     for profile in &settings.airports {
         let mut names = Vec::new();
-        if let Some(yaml) = load_profile_cache(&profile.id)? {
-            if let Ok(proxies) = extract_proxies(&yaml) {
-                for proxy in proxies {
-                    let renamed = uniquify_proxy(proxy, &profile.name, &mut used_names);
-                    if let Some(n) = renamed.get("name").and_then(|v| v.as_str()) {
-                        names.push(n.to_string());
+        if profile.enabled {
+            if let Ok(Some(yaml)) = load_profile_cache(&profile.id) {
+                if let Ok(proxies) = extract_proxies(&yaml) {
+                    for proxy in proxies {
+                        let renamed = uniquify_proxy(proxy, &profile.name, &mut used_names);
+                        if let Some(n) = renamed.get("name").and_then(|v| v.as_str()) {
+                            names.push(n.to_string());
+                        }
                     }
                 }
             }
@@ -219,4 +247,22 @@ fn uniquify_proxy(mut proxy: Value, airport_name: &str, used: &mut HashSet<Strin
 
 fn looks_like_yaml(text: &str) -> bool {
     text.contains("proxies:") || text.contains("proxy-groups:") || text.starts_with("port:")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_proxies, proxy_names};
+
+    #[test]
+    fn extract_proxies_filters_junk_info_nodes() {
+        let yaml = r#"
+proxies:
+  - { name: "剩余流量：120 GB", type: ss, server: 1.1.1.1, port: 443 }
+  - { name: "套餐到期：2027-01-01", type: ss, server: 1.1.1.1, port: 443 }
+  - { name: "香港 01", type: ss, server: 1.2.3.4, port: 443 }
+  - { name: "日本 02", type: ss, server: 5.6.7.8, port: 443 }
+"#;
+        let proxies = extract_proxies(yaml).expect("valid yaml");
+        assert_eq!(proxy_names(&proxies), vec!["香港 01", "日本 02"]);
+    }
 }

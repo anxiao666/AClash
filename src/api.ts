@@ -83,6 +83,7 @@ export type CompanyMeta = {
 
 export type StatusPayload = {
   running: boolean;
+  starting?: boolean;
   elevated: boolean;
   tunEnabled: boolean;
   proxyEnabled: boolean;
@@ -99,6 +100,8 @@ export type StatusPayload = {
   dataDir: string;
   version: { version?: string } | null;
   memoryBytes?: number | null;
+  lastError?: string | null;
+  startupNotice?: string | null;
 };
 
 export type SettingsPayload = {
@@ -181,6 +184,10 @@ export async function enableCompanyFromConf(confText: string) {
   return invoke<SettingsPayload>("enable_company_from_conf", { confText });
 }
 
+export async function enableCompanyFromFile(path: string) {
+  return invoke<SettingsPayload>("enable_company_from_file", { path });
+}
+
 export async function setCompanyEnabled(enabled: boolean) {
   return invoke<SettingsPayload>("set_company_enabled", { enabled });
 }
@@ -252,10 +259,6 @@ export async function testProxyDelay(name: string, url?: string) {
   return invoke<number>("test_proxy_delay", { name, url: url || null });
 }
 
-export async function checkCompany() {
-  return invoke<number>("check_company");
-}
-
 export type IpItem = {
   key: string;
   label: string;
@@ -276,12 +279,43 @@ export async function testProxyDelays(names: string[]) {
   return invoke<DelayItem[]>("test_proxy_delays", { names });
 }
 
+export type ConnectionMetadata = {
+  network?: string;
+  type?: string;
+  sourceIP?: string;
+  destinationIP?: string;
+  sourcePort?: string;
+  destinationPort?: string;
+  host?: string;
+  process?: string;
+  processPath?: string;
+};
+
+export type ConnectionItem = {
+  id: string;
+  metadata?: ConnectionMetadata;
+  upload?: number;
+  download?: number;
+  start?: string;
+  chains?: string[];
+  rule?: string;
+  rulePayload?: string;
+};
+
 export async function getConnections() {
   return invoke<{
-    connections?: unknown[];
+    connections?: ConnectionItem[];
     uploadTotal?: number;
     downloadTotal?: number;
   }>("get_connections");
+}
+
+export async function closeConnections() {
+  return invoke<void>("close_connections");
+}
+
+export async function closeConnection(id: string) {
+  return invoke<void>("close_connection", { id });
 }
 
 export async function readLogs(maxLines = 400) {
@@ -296,12 +330,12 @@ export async function openDataDir() {
   return invoke<void>("open_data_dir");
 }
 
-export async function readTextFile(path: string) {
-  return invoke<string>("read_text_file", { path });
-}
-
 export async function quitApp() {
   return invoke<void>("quit_app");
+}
+
+export async function relaunchAsAdmin() {
+  return invoke<void>("relaunch_as_admin");
 }
 
 export async function getAutostart() {

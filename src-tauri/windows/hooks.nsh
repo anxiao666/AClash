@@ -8,9 +8,16 @@
   Pop $0
   nsExec::Exec 'taskkill /F /T /IM "mihomo.exe"'
   Pop $0
-  ; Remove elevated logon task created for autostart.
-  nsExec::Exec 'schtasks /Delete /TN "AClash" /F'
-  Pop $0
+  ; Always disable Windows system proxy before uninstall/update so users are never left offline.
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyEnable" 0
+  System::Call 'wininet::InternetSetOptionW(i 0, i 39, i 0, i 0)'
+  System::Call 'wininet::InternetSetOptionW(i 0, i 37, i 0, i 0)'
+  ; Only remove autostart entries on real uninstall, never during in-place update.
+  ${If} $UpdateMode <> 1
+    nsExec::Exec 'schtasks /Delete /TN "AClash" /F'
+    Pop $0
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "AClash"
+  ${EndIf}
   Sleep 800
 !macroend
 

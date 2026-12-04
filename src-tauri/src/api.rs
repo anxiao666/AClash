@@ -1,21 +1,54 @@
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
 use crate::settings::AppSettings;
 
-fn auth_client(_settings: &AppSettings) -> reqwest::Client {
-    reqwest::Client::new()
+static LOCAL_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static DIRECT_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_local_client() -> AppResult<&'static reqwest::Client> {
+    if let Some(client) = LOCAL_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(16)
+        .connect_timeout(Duration::from_secs(3))
+        .build()
+        .map_err(AppError::from)?;
+    let _ = LOCAL_HTTP_CLIENT.set(client);
+    Ok(LOCAL_HTTP_CLIENT.get().expect("local http client"))
 }
 
-async fn send_json(
+fn shared_direct_client() -> AppResult<&'static reqwest::Client> {
+    if let Some(client) = DIRECT_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(AppError::from)?;
+    let _ = DIRECT_HTTP_CLIENT.set(client);
+    Ok(DIRECT_HTTP_CLIENT.get().expect("direct http client"))
+}
+
+async fn send_json_with_timeout(
     settings: &AppSettings,
     method: reqwest::Method,
     path: &str,
     body: Option<Value>,
+    timeout_secs: u64,
 ) -> AppResult<Value> {
-    let client = auth_client(settings);
+    let client = shared_local_client()?;
     let url = format!("{}{}", settings.api_base().trim_end_matches('/'), path);
-    let mut req = client.request(method, url);
+    let mut req = client
+        .request(method, url)
+        .timeout(Duration::from_secs(timeout_secs));
     if !settings.secret.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", settings.secret));
     }
@@ -36,37 +69,77 @@ async fn send_json(
     Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
 
+async fn send_json(
+    settings: &AppSettings,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> AppResult<Value> {
+    send_json_with_timeout(settings, method, path, body, 8).await
+}
+
 pub async fn get_version(settings: &AppSettings) -> AppResult<Value> {
-    send_json(settings, reqwest::Method::GET, "/version", None).await
+    send_json_with_timeout(settings, reqwest::Method::GET, "/version", None, 3).await
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let h = host.trim();
+    let h = if h.is_empty() { "127.0.0.1" } else { h };
+    if h.contains(':') && !h.starts_with('[') {
+        format!("[{h}]:{port}")
+    } else {
+        format!("{h}:{port}")
+    }
 }
 
 /// Query public egress IP. When `via_proxy` is true, go through local mixed-port.
-pub async fn fetch_outbound_ip(mixed_port: u16, via_proxy: bool) -> AppResult<String> {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8));
-    if via_proxy {
-        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{mixed_port}"))
+pub async fn fetch_outbound_ip(
+    proxy_host: &str,
+    mixed_port: u16,
+    via_proxy: bool,
+) -> AppResult<String> {
+    let (client_owned, urls): (Option<reqwest::Client>, &[&str]) = if via_proxy {
+        let proxy_url = format!("http://{}", format_host_port(proxy_host, mixed_port));
+        let proxy = reqwest::Proxy::all(&proxy_url)
             .map_err(|e| AppError::from(format!("代理设置失败: {e}")))?;
-        builder = builder.proxy(proxy);
+        let client = reqwest::Client::builder()
+            .proxy(proxy)
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(6))
+            .build()
+            .map_err(|e| AppError::from(format!("创建客户端失败: {e}")))?;
+        (
+            Some(client),
+            &[
+                "https://api.ipify.org",
+                "https://api.ip.sb/ip",
+                "https://ifconfig.me/ip",
+            ],
+        )
     } else {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|e| AppError::from(format!("创建客户端失败: {e}")))?;
+        // Prefer fast CN-reachable plain-text IP echo endpoints first for direct egress.
+        (
+            None,
+            &[
+                "https://myip.ipip.net/s",
+                "https://4.ipw.cn",
+                "https://api.ipify.org",
+                "https://api.ip.sb/ip",
+            ],
+        )
+    };
+    let client: &reqwest::Client = match client_owned.as_ref() {
+        Some(c) => c,
+        None => shared_direct_client()?,
+    };
 
-    // Prefer plain-text endpoints; fall through on failure.
-    let urls = [
-        "https://api.ipify.org",
-        "https://api.ip.sb/ip",
-        "https://ifconfig.me/ip",
-    ];
     let mut last_err = String::from("查询出口 IP 失败");
     for url in urls {
-        match client.get(url).send().await {
+        match client.get(*url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 let text = resp.text().await.unwrap_or_default();
                 let ip = text.trim().trim_matches('"').to_string();
-                if !ip.is_empty() && ip.len() < 64 {
+                if ip.parse::<std::net::IpAddr>().is_ok() {
                     return Ok(ip);
                 }
                 last_err = format!("无效响应: {text}");
@@ -123,6 +196,43 @@ pub async fn close_all_connections(settings: &AppSettings) -> AppResult<()> {
     Ok(())
 }
 
+pub async fn close_connection(settings: &AppSettings, id: &str) -> AppResult<()> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::from("连接 ID 不能为空"));
+    }
+    let path = format!("/connections/{}", urlencoding_path(trimmed));
+    send_json_with_timeout(settings, reqwest::Method::DELETE, &path, None, 5).await?;
+    Ok(())
+}
+
+/// Close only active connections routed through `group` (e.g. "PROXY"),
+/// preserving company VPN and direct connections.
+pub async fn close_connections_for_group(settings: &AppSettings, group: &str) -> AppResult<()> {
+    let snapshot = get_connections(settings).await?;
+    let Some(conns) = snapshot.get("connections").and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    let mut ids = Vec::new();
+    for conn in conns {
+        let matched = conn
+            .get("chains")
+            .and_then(|v| v.as_array())
+            .map(|chains| chains.iter().any(|c| c.as_str() == Some(group)))
+            .unwrap_or(false);
+        if matched {
+            if let Some(id) = conn.get("id").and_then(|v| v.as_str()) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    for id in ids {
+        let path = format!("/connections/{}", urlencoding_path(&id));
+        let _ = send_json_with_timeout(settings, reqwest::Method::DELETE, &path, None, 3).await;
+    }
+    Ok(())
+}
+
 pub async fn proxy_delay(
     settings: &AppSettings,
     name: &str,
@@ -139,97 +249,14 @@ pub async fn proxy_delay(
         timeout_ms,
         urlencoding_path(url)
     );
-    let value = send_json(settings, reqwest::Method::GET, &path, None).await?;
+    let timeout_secs = (timeout_ms / 1000).saturating_add(5).max(8);
+    let value =
+        send_json_with_timeout(settings, reqwest::Method::GET, &path, None, timeout_secs).await?;
     let delay = value.get("delay").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     if delay == 0 {
         return Err(AppError::from("测速超时或节点不可用"));
     }
     Ok(delay)
-}
-
-/// TCP connect via local mixed-port (SOCKS5). Used for company VPN health checks:
-/// WireGuard endpoints are not HTTPS sites, and gstatic is outside AllowedIPs.
-pub async fn socks5_connect_ms(
-    mixed_port: u16,
-    dest_host: &str,
-    dest_port: u16,
-    timeout_ms: u64,
-) -> AppResult<u32> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-
-    let host = dest_host.trim();
-    if host.is_empty() || dest_port == 0 {
-        return Err(AppError::from("探测目标无效"));
-    }
-    let timeout = std::time::Duration::from_millis(timeout_ms.max(500));
-    let started = std::time::Instant::now();
-    let result = tokio::time::timeout(timeout, async {
-        let mut stream = TcpStream::connect(("127.0.0.1", mixed_port)).await?;
-        stream.write_all(&[0x05, 0x01, 0x00]).await?;
-        let mut greet = [0u8; 2];
-        stream.read_exact(&mut greet).await?;
-        if greet[0] != 0x05 || greet[1] != 0x00 {
-            return Err(std::io::Error::other("SOCKS5 握手失败"));
-        }
-
-        let mut req = vec![0x05, 0x01, 0x00];
-        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-            req.push(0x01);
-            req.extend_from_slice(&ip.octets());
-        } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
-            req.push(0x04);
-            req.extend_from_slice(&ip.octets());
-        } else {
-            let bytes = host.as_bytes();
-            if bytes.len() > 255 {
-                return Err(std::io::Error::other("主机名过长"));
-            }
-            req.push(0x03);
-            req.push(bytes.len() as u8);
-            req.extend_from_slice(bytes);
-        }
-        req.push((dest_port >> 8) as u8);
-        req.push((dest_port & 0xff) as u8);
-        stream.write_all(&req).await?;
-
-        let mut head = [0u8; 4];
-        stream.read_exact(&mut head).await?;
-        if head[0] != 0x05 || head[1] != 0x00 {
-            return Err(std::io::Error::other(format!(
-                "SOCKS5 连接失败 code={}",
-                head[1]
-            )));
-        }
-        match head[3] {
-            0x01 => {
-                let mut skip = [0u8; 4 + 2];
-                stream.read_exact(&mut skip).await?;
-            }
-            0x03 => {
-                let mut len = [0u8; 1];
-                stream.read_exact(&mut len).await?;
-                let mut skip = vec![0u8; len[0] as usize + 2];
-                stream.read_exact(&mut skip).await?;
-            }
-            0x04 => {
-                let mut skip = [0u8; 16 + 2];
-                stream.read_exact(&mut skip).await?;
-            }
-            _ => return Err(std::io::Error::other("SOCKS5 地址类型未知")),
-        }
-        Ok::<(), std::io::Error>(())
-    })
-    .await;
-
-    match result {
-        Ok(Ok(())) => {
-            let ms = started.elapsed().as_millis() as u32;
-            Ok(ms.max(1))
-        }
-        Ok(Err(e)) => Err(AppError::from(format!("公司网络探测失败: {e}"))),
-        Err(_) => Err(AppError::from("公司网络探测超时")),
-    }
 }
 
 fn urlencoding_path(value: &str) -> String {
