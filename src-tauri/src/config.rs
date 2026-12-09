@@ -316,7 +316,9 @@ pub fn build_config(
         valid_targets.insert(c.name.clone());
     }
 
-    // rules — user custom first, then company, then domestic/foreign/final policies
+    // rules — user custom first, then domain/geosite matches (zero extra DNS),
+    // then resolving company & LAN IP-CIDRs so domains resolving into corporate
+    // or LAN subnets match automatically, then IP-direct apps, GeoIP, Final.
     let mut rules: Vec<Value> = Vec::new();
     for rule in &settings.custom_rules {
         if !valid_targets.contains(rule.target.trim()) {
@@ -356,21 +358,6 @@ pub fn build_config(
                     "DOMAIN-SUFFIX,{},{}",
                     d.trim(),
                     company_policy
-                )));
-            }
-        }
-        for cidr in &c.cidrs {
-            let cidr = cidr.trim();
-            if cidr.is_empty() || company::is_default_route_cidr(cidr) {
-                continue;
-            }
-            if cidr.contains(':') {
-                rules.push(Value::from(format!(
-                    "IP-CIDR6,{cidr},{company_policy},no-resolve"
-                )));
-            } else {
-                rules.push(Value::from(format!(
-                    "IP-CIDR,{cidr},{company_policy},no-resolve"
                 )));
             }
         }
@@ -414,21 +401,6 @@ pub fn build_config(
         }
     }
 
-    // Avoid GEOIP,private: it can swallow fake-ip (198.18.0.0/16) and force DIRECT.
-    if settings.lan_direct {
-        for cidr in [
-            "0.0.0.0/8",
-            "10.0.0.0/8",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "224.0.0.0/4",
-            "240.0.0.0/4",
-        ] {
-            rules.push(Value::from(format!("IP-CIDR,{cidr},DIRECT,no-resolve")));
-        }
-    }
     // Force IP echo hosts through PROXY so home "代理出口" tracks the selected node.
     for host in [
         "ipify.org",
@@ -441,21 +413,69 @@ pub fn build_config(
     }
     rules.push(Value::from("AND,((DST-PORT,443),(NETWORK,UDP)),REJECT"));
     rules.push(Value::from("GEOSITE,private,DIRECT"));
-    // IP-direct apps: keep explicit bypass so Final can stay DIRECT.
     rules.push(Value::from(format!(
         "GEOSITE,telegram,{}",
         crate::settings::POLICY_FOREIGN
     )));
+    rules.push(Value::from(format!(
+        "GEOSITE,discord,{}",
+        crate::settings::POLICY_FOREIGN
+    )));
+    rules.push(Value::from(format!(
+        "GEOSITE,cn,{}",
+        crate::settings::POLICY_DOMESTIC
+    )));
+    rules.push(Value::from(format!(
+        "GEOSITE,geolocation-!cn,{}",
+        crate::settings::POLICY_FOREIGN
+    )));
+
+    // Resolving IP-CIDR rules sit after domain/geosite rules so known CN/foreign
+    // sites do not pay extra DNS lookups, while unknown domains resolving into
+    // corporate or LAN CIDRs (e.g. *.servision.io -> 192.168.1.x) still route
+    // through the right outbound instead of falling through to Final.
+    if let Some(c) = company {
+        let company_policy = crate::settings::POLICY_COMPANY;
+        for cidr in &c.cidrs {
+            let cidr = cidr.trim();
+            if cidr.is_empty() || company::is_default_route_cidr(cidr) {
+                continue;
+            }
+            let rule = if cidr.contains(':') {
+                format!("IP-CIDR6,{cidr},{company_policy}")
+            } else {
+                format!("IP-CIDR,{cidr},{company_policy}")
+            };
+            if !rules.iter().any(|r| r.as_str() == Some(rule.as_str())) {
+                rules.push(Value::from(rule));
+            }
+        }
+    }
+
+    // Avoid GEOIP,private: it can swallow fake-ip (198.18.0.0/16) and force DIRECT.
+    if settings.lan_direct {
+        for cidr in [
+            "10.0.0.0/8",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ] {
+            rules.push(Value::from(format!("IP-CIDR,{cidr},DIRECT")));
+        }
+        for cidr in ["0.0.0.0/8", "224.0.0.0/4", "240.0.0.0/4"] {
+            rules.push(Value::from(format!("IP-CIDR,{cidr},DIRECT,no-resolve")));
+        }
+    }
+
+    // IP-direct apps: keep explicit bypass after company/LAN CIDRs so Final can stay DIRECT
+    // without hijacking loopback/LAN traffic (e.g. Discord local RPC).
     rules.push(Value::from(format!(
         "PROCESS-NAME,Telegram.exe,{}",
         crate::settings::POLICY_FOREIGN
     )));
     rules.push(Value::from(format!(
         "PROCESS-NAME,Telegram,{}",
-        crate::settings::POLICY_FOREIGN
-    )));
-    rules.push(Value::from(format!(
-        "GEOSITE,discord,{}",
         crate::settings::POLICY_FOREIGN
     )));
     rules.push(Value::from(format!(
@@ -475,16 +495,8 @@ pub fn build_config(
         crate::settings::POLICY_FOREIGN
     )));
     rules.push(Value::from(format!(
-        "GEOSITE,cn,{}",
-        crate::settings::POLICY_DOMESTIC
-    )));
-    rules.push(Value::from(format!(
         "GEOIP,CN,{}",
         crate::settings::POLICY_DOMESTIC
-    )));
-    rules.push(Value::from(format!(
-        "GEOSITE,geolocation-!cn,{}",
-        crate::settings::POLICY_FOREIGN
     )));
     rules.push(Value::from(format!(
         "MATCH,{}",
@@ -608,7 +620,7 @@ mod tests {
         let yaml_no_company = build_config(&settings, &[], None).expect("config without company");
         assert!(!yaml_no_company.contains("corp.local"));
         assert!(yaml_no_company.contains("DOMAIN-SUFFIX,example.com,PROXY"));
-        assert!(!yaml_no_company.contains("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
+        assert!(!yaml_no_company.contains("IP-CIDR,192.168.0.0/16,DIRECT"));
 
         // With company VPN having IP endpoint, empty DNS, and 0.0.0.0/0 in cidrs.
         let mut prof = company::default_profile();
@@ -627,9 +639,26 @@ mod tests {
         assert!(yaml_with_company.contains("IP-CIDR,203.0.113.10/32,DIRECT,no-resolve"));
         assert!(!yaml_with_company.contains("DOMAIN,203.0.113.10,DIRECT"));
         assert!(!yaml_with_company.contains("IP-CIDR,0.0.0.0/0,公司"));
-        assert!(yaml_with_company.contains("IP-CIDR,10.30.0.0/24,公司,no-resolve"));
+        // Company CIDRs must resolve domains (no `,no-resolve`) and sit after geosite
+        // rules and before GEOIP,CN so domains pointing to corporate subnets match.
+        assert!(yaml_with_company.contains("IP-CIDR,10.30.0.0/24,公司"));
+        assert!(!yaml_with_company.contains("IP-CIDR,10.30.0.0/24,公司,no-resolve"));
+        let pos_cn = yaml_with_company.find("GEOSITE,cn,国内").unwrap();
+        let pos_foreign = yaml_with_company.find("GEOSITE,geolocation-!cn,国外").unwrap();
+        let pos_cidr = yaml_with_company.find("IP-CIDR,10.30.0.0/24,公司").unwrap();
+        let pos_geoip = yaml_with_company.find("GEOIP,CN,国内").unwrap();
+        assert!(pos_cn < pos_foreign && pos_foreign < pos_cidr && pos_cidr < pos_geoip);
         assert!(!yaml_with_company.contains("remote-dns-resolve"));
         assert!(yaml_with_company.contains("DOMAIN-SUFFIX,corp.local,公司"));
+
+        // With lan_direct enabled, company CIDRs must take precedence over resolving LAN CIDRs.
+        settings.lan_direct = true;
+        let yaml_lan = build_config(&settings, &[], Some(&prof)).expect("config with lan_direct");
+        let pos_company_cidr = yaml_lan.find("IP-CIDR,10.30.0.0/24,公司").unwrap();
+        let pos_lan_cidr = yaml_lan.find("IP-CIDR,192.168.0.0/16,DIRECT").unwrap();
+        let pos_discord_proc = yaml_lan.find("PROCESS-NAME,Discord.exe,国外").unwrap();
+        assert!(!yaml_lan.contains("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
+        assert!(pos_company_cidr < pos_lan_cidr && pos_lan_cidr < pos_discord_proc);
 
         // Public DNS must NOT be hijacked into company tunnel; private DNS should be routed to company.
         prof.dns = "223.5.5.5".into();
